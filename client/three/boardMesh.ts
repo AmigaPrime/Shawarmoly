@@ -7,6 +7,7 @@ import {
   createToonMaterial,
   createWoodTableTexture,
 } from './materials';
+import { SpitCarverCrew } from './spitCarvers';
 
 export const CORNER_SIZE = 2.4;
 export const EDGE_WIDTH = 1.55;
@@ -92,6 +93,7 @@ export class ShawarmolyBoard {
   private readonly tileHighlightHover: THREE.Group;
   private readonly tileHighlightSelected: THREE.Group;
   private readonly centerSpitGroup = new THREE.Group();
+  private readonly carverCrew = new SpitCarverCrew();
   private readonly grillHeaterMaterials: THREE.MeshToonMaterial[] = [];
   private readonly steamPuffs: SteamPuff[] = [];
   private readonly saucePotGroup = new THREE.Group();
@@ -618,6 +620,9 @@ export class ShawarmolyBoard {
       });
     }
 
+    // Tiny cooks who parade the plaza and carve meat off the spit
+    this.group.add(this.carverCrew.group);
+
     // Twin angled 3D card decks: AMBA RUSH (mango-orange) & SAVTA'S SECRET (Mediterranean teal)
     this.buildCardDeck(-3.75, 3.75, 0xf59e0b, 0xfef3c7, 'chance');
     this.buildCardDeck(3.75, -3.75, 0x14b8a6, 0xfef9c3, 'community');
@@ -1107,6 +1112,7 @@ export class ShawarmolyBoard {
   public update(dt: number, elapsed: number): void {
     // 1. Spin the giant center shawarma spit
     this.centerSpitGroup.rotation.y += dt * 0.9;
+    this.carverCrew.update(dt);
 
     // 2. Pulse grill heater coils & rotisserie point light
     const glow = 0.85 + Math.sin(elapsed * 4.2) * 0.25;
@@ -1170,5 +1176,6 @@ export class ShawarmolyBoard {
     for (const geo of this.geometriesToDispose) geo.dispose();
     for (const mat of this.materialsToDispose) mat.dispose();
     for (const tex of this.texturesToDispose) tex.dispose();
+    this.carverCrew.dispose();
   }
 }
