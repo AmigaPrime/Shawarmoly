@@ -77,7 +77,7 @@ export interface EngineResult {
   error?: string;
 }
 
-const MAX_LOGS = 60;
+const MAX_LOGS = 500;
 
 function cloneState(state: GameState): GameState {
   return structuredClone(state);
@@ -95,7 +95,7 @@ function pushLog(state: GameState, text: string, tone: LogEntry['tone'] = 'info'
     tone,
   });
   if (state.logs.length > MAX_LOGS) {
-    state.logs = state.logs.slice(-MAX_LOGS);
+    state.logs.splice(0, state.logs.length - MAX_LOGS);
   }
 }
 
@@ -196,6 +196,11 @@ export function seatHumanPlayer(state: GameState, id: string, name: string, piec
     state.turnOrder.push(id);
     // Keep the same bidders and deadline for an auction already in progress.
     state.auction?.passedPlayerIds.push(id);
+    pushLog(
+      state,
+      `${player.name} received ₪${player.cash} from the bank as a late-join allowance.`,
+      'money',
+    );
   }
 }
 
@@ -553,7 +558,7 @@ function advanceToNextPlayer(state: GameState, events: GameEvent[], rng?: () => 
     const payout = Math.min(MAX_PASSIVE_INCOME, ownedCount * passivePerProp);
     if (payout > 0) {
       player.cash += payout;
-      const message = `${player.name} earned ₪${payout} Royal Spit Royalties!`;
+      const message = `${player.name} received ₪${payout} from the bank in Royal Spit Royalties.`;
       events.push({ type: 'toast', playerId: player.id, amount: payout, message });
       pushLog(state, message, 'money');
     }
@@ -592,7 +597,8 @@ function distributeTax(
   payer: PlayerState,
   amount: number,
   events: GameEvent[],
-): void {
+): string {
+  const allocations: string[] = [];
   let distributed = 0;
   if (state.settings.roguelikeMode) {
     const siphoners = state.players
@@ -607,14 +613,66 @@ function distributeTax(
       distributed += payout;
       const message = `${player.name} siphoned ₪${payout} from ${payer.name}'s tax!`;
       events.push({ type: 'toast', playerId: player.id, amount: payout, message });
-      pushLog(state, message, 'money');
+      allocations.push(`₪${payout} to ${player.name} (Amba Siphon)`);
     }
   }
+  const previousPot = state.freeParkingPot;
   if (state.settings.freeParkingPot) {
     state.freeParkingPot = Math.min(
       FREE_PARKING_POT_CAP,
       state.freeParkingPot + amount - distributed,
     );
+  }
+  const deposited = state.freeParkingPot - previousPot;
+  const bankRemainder = amount - distributed - deposited;
+  allocations.push(
+    deposited > 0
+      ? `₪${deposited} deposited in the Free Amba & Chips Pot`
+      : 'nothing added to the Free Amba & Chips Pot',
+    bankRemainder > 0 ? `₪${bankRemainder} kept by the bank` : 'nothing kept by the bank',
+  );
+  return allocations.join('; ');
+}
+
+function applyPayment(
+  state: GameState,
+  player: PlayerState,
+  amount: number,
+  creditorId: string | null,
+  reason: string,
+  events: GameEvent[],
+  isTax: boolean,
+  settlingDebt = false,
+): void {
+  player.cash -= amount;
+  const payment = `${player.name} ${settlingDebt ? 'settled a debt of' : 'paid'} ₪${amount}`;
+  if (creditorId) {
+    const creditor = findPlayer(state, creditorId);
+    if (creditor && !creditor.bankrupt) {
+      creditor.cash += amount;
+      pushLog(state, `${payment} to ${creditor.name} (${reason}).`, 'money');
+    } else {
+      pushLog(
+        state,
+        `₪${amount} was deducted from ${player.name} (${reason}${settlingDebt ? '; debt settled' : ''}), but ${creditor?.name ?? 'the creditor'} was unavailable, so the cash was removed from play.`,
+        'money',
+      );
+    }
+    events.push({
+      type: 'rentPaid',
+      playerId: player.id,
+      targetPlayerId: creditorId,
+      tileIndex: player.position,
+      amount,
+      message: settlingDebt
+        ? `${player.name} settled ₪${amount} debt to ${creditor?.name ?? 'creditor'}`
+        : `${player.name} paid ₪${amount} to ${creditor?.name ?? 'owner'}`,
+    });
+  } else if (isTax) {
+    const allocations = distributeTax(state, player, amount, events);
+    pushLog(state, `${payment} in tax (${reason}): ${allocations}.`, 'money');
+  } else {
+    pushLog(state, `${payment} to the bank (${reason}).`, 'money');
   }
 }
 
@@ -630,31 +688,7 @@ function chargePlayer(
   if (amount <= 0) return true;
 
   if (player.cash >= amount) {
-    player.cash -= amount;
-    if (creditorId) {
-      const creditor = findPlayer(state, creditorId);
-      if (creditor && !creditor.bankrupt) {
-        creditor.cash += amount;
-      }
-      events.push({
-        type: 'rentPaid',
-        playerId: player.id,
-        targetPlayerId: creditorId,
-        tileIndex: player.position,
-        amount,
-        message: `${player.name} paid ₪${amount} to ${creditor?.name ?? 'owner'}`,
-      });
-      pushLog(
-        state,
-        `${player.name} paid ₪${amount} to ${creditor?.name ?? 'owner'} (${reason})`,
-        'money',
-      );
-    } else {
-      if (isTax) {
-        distributeTax(state, player, amount, events);
-      }
-      pushLog(state, `${player.name} paid ₪${amount} (${reason})`, 'money');
-    }
+    applyPayment(state, player, amount, creditorId, reason, events, isTax);
     return true;
   }
 
@@ -666,7 +700,14 @@ function chargePlayer(
     isTax,
   };
   state.phase = 'debt';
-  pushLog(state, `${player.name} owes ₪${amount} (${reason}) and must raise funds!`, 'danger');
+  const creditor = creditorId
+    ? (findPlayer(state, creditorId)?.name ?? 'the property owner')
+    : 'the bank';
+  pushLog(
+    state,
+    `${player.name} owes ₪${amount} to ${creditor} (${reason}). No cash paid yet; funds must be raised.`,
+    'danger',
+  );
   return false;
 }
 
@@ -678,33 +719,8 @@ export function trySettleDebt(state: GameState, events: GameEvent[]): boolean {
     return false;
   }
 
-  const { amountOwed, creditorId, reason, isTax } = state.debt;
-  debtor.cash -= amountOwed;
-
-  if (creditorId) {
-    const creditor = findPlayer(state, creditorId);
-    if (creditor && !creditor.bankrupt) {
-      creditor.cash += amountOwed;
-    }
-    events.push({
-      type: 'rentPaid',
-      playerId: debtor.id,
-      targetPlayerId: creditorId,
-      tileIndex: debtor.position,
-      amount: amountOwed,
-      message: `${debtor.name} settled ₪${amountOwed} debt to ${creditor?.name ?? 'creditor'}`,
-    });
-    pushLog(
-      state,
-      `${debtor.name} settled ₪${amountOwed} debt to ${creditor?.name ?? 'creditor'}`,
-      'money',
-    );
-  } else {
-    if (isTax) {
-      distributeTax(state, debtor, amountOwed, events);
-    }
-    pushLog(state, `${debtor.name} settled ₪${amountOwed} (${reason})`, 'money');
-  }
+  const { amountOwed, creditorId, reason, isTax = false } = state.debt;
+  applyPayment(state, debtor, amountOwed, creditorId, reason, events, isTax, true);
 
   state.debt = null;
   state.phase = 'postRoll';
@@ -737,11 +753,18 @@ function offerBoonChoice(
 }
 
 function awardPassGo(state: GameState, player: PlayerState, landedExactGo: boolean): number {
-  let bonus = landedExactGo && state.settings.doubleGoBonus ? PASS_GO_BONUS * 2 : PASS_GO_BONUS;
+  const doubleGoReward = landedExactGo && state.settings.doubleGoBonus;
+  let bonus = doubleGoReward ? PASS_GO_BONUS * 2 : PASS_GO_BONUS;
+  let breakdown = doubleGoReward ? `₪${bonus} double-GO reward` : `₪${bonus} GO reward`;
   if (state.settings.roguelikeMode) {
-    bonus += getBoonValue(player.boons, 'goBonus');
+    const encore = getBoonValue(player.boons, 'goBonus');
+    bonus += encore;
+    if (encore > 0) {
+      breakdown += ` + ₪${encore} Tahana Encore`;
+    }
     if (state.activeMutator?.id === 'ambaFlood') {
       bonus += HAFLA_VALUES.ambaFlood;
+      breakdown += ` + ₪${HAFLA_VALUES.ambaFlood} Amba Flood`;
     }
     player.lapsCompleted += 1;
     player.rerollTokens = Math.min(MAX_REROLL_TOKENS, player.rerollTokens + 1);
@@ -749,7 +772,7 @@ function awardPassGo(state: GameState, player: PlayerState, landedExactGo: boole
   player.cash += bonus;
   pushLog(
     state,
-    `${player.name} ${landedExactGo ? 'landed on' : 'passed'} Tahana Merkazit (GO) and collected ₪${bonus}!`,
+    `${player.name} ${landedExactGo ? 'landed on' : 'passed'} Tahana Merkazit (GO) and collected ₪${bonus} from the bank (${breakdown}).`,
     'money',
   );
   return bonus;
@@ -800,7 +823,7 @@ function continueMovement(
           if (stolen > 0) {
             other.cash -= stolen;
             player.cash += stolen;
-            const stealMsg = `${player.name} drove by ${other.name} and stole ₪${stolen}!`;
+            const stealMsg = `${player.name} took ₪${stolen} from ${other.name} (Mangal Drive-By).`;
             events.push({
               type: 'toast',
               playerId: player.id,
@@ -868,7 +891,11 @@ function resolveCard(
     const bonus = getBoonValue(player.boons, 'cardBonus');
     if (bonus > 0) {
       player.cash += bonus;
-      pushLog(state, `${player.name} gained +₪${bonus} from Golden Pickle Jar!`, 'money');
+      pushLog(
+        state,
+        `${player.name} received ₪${bonus} from the bank (Golden Pickle Jar for drawing "${card.title}").`,
+        'money',
+      );
     }
   }
 
@@ -877,6 +904,13 @@ function resolveCard(
     case 'money': {
       if (effect.amount >= 0) {
         player.cash += effect.amount;
+        if (effect.amount > 0) {
+          pushLog(
+            state,
+            `${player.name} received ₪${effect.amount} from the bank ("${card.title}").`,
+            'money',
+          );
+        }
         state.phase = 'postRoll';
       } else {
         const paid = chargePlayer(
@@ -975,7 +1009,14 @@ function resolveCard(
       if (totalRepair === 0) {
         state.phase = 'postRoll';
       } else {
-        const paid = chargePlayer(state, player, totalRepair, null, card.title, events, false);
+        const paid = chargePlayer(
+          state,
+          player,
+          totalRepair,
+          null,
+          `Repairs: "${card.title}"`,
+          events,
+        );
         if (paid) state.phase = 'postRoll';
       }
       return;
@@ -988,11 +1029,14 @@ function resolveCard(
         for (const other of others) {
           other.cash += effect.amount;
         }
-        pushLog(
-          state,
-          `${player.name} paid ₪${effect.amount} to each chef (₪${total} total)`,
-          'money',
-        );
+        if (total > 0) {
+          const recipients = others.map((other) => other.name).join(', ');
+          pushLog(
+            state,
+            `${player.name} paid ₪${effect.amount} each to ${recipients} (₪${total} total for "${card.title}").`,
+            'money',
+          );
+        }
         state.phase = 'postRoll';
       } else {
         const paid = chargePlayer(state, player, total, null, card.title, events, false);
@@ -1003,13 +1047,23 @@ function resolveCard(
     case 'collectFromEachPlayer': {
       const others = state.players.filter((p) => !p.bankrupt && p.id !== player.id);
       let collected = 0;
+      const payments: string[] = [];
       for (const other of others) {
         const payment = Math.min(other.cash, effect.amount);
         other.cash -= payment;
         collected += payment;
+        if (payment > 0) payments.push(`₪${payment} from ${other.name}`);
       }
       player.cash += collected;
-      pushLog(state, `${player.name} collected ₪${collected} from fellow chefs`, 'money');
+      if (collected > 0) {
+        pushLog(
+          state,
+          `${player.name} collected ₪${collected} total for "${card.title}": ${payments.join('; ')}.`,
+          'money',
+        );
+      } else {
+        pushLog(state, `${player.name} collected no cash for "${card.title}".`, 'info');
+      }
       state.phase = 'postRoll';
       break;
     }
@@ -1055,16 +1109,20 @@ function resolveLandedTile(
     }
     case 'tax': {
       let amount = tile.taxAmount ?? 100;
+      const modifiers: string[] = [];
       if (state.settings.roguelikeMode) {
         if (state.activeMutator?.id === 'auditBlitz') {
           amount = Math.round(amount * (1 + HAFLA_VALUES.auditBlitz / 100));
+          modifiers.push('Audit Blitz');
         }
         const immunity = getBoonValue(player.boons, 'auditImmunity');
         if (immunity > 0) {
           amount = Math.max(0, Math.round(amount * (1 - immunity / 100)));
+          modifiers.push('Burekas Bribe');
         }
       }
-      const paid = chargePlayer(state, player, amount, null, tile.name, events, true);
+      const reason = modifiers.length > 0 ? `${tile.name}; ${modifiers.join(', ')}` : tile.name;
+      const paid = chargePlayer(state, player, amount, null, reason, events, true);
       if (paid) state.phase = 'postRoll';
       return;
     }
@@ -1122,9 +1180,9 @@ function resolveLandedTile(
           amount: rent,
           message: critMsg,
         });
-        pushLog(state, critMsg, 'danger');
       }
-      const paid = chargePlayer(state, player, rent, prop.ownerId, `Rent for ${tile.name}`, events);
+      const reason = `Rent for ${tile.name}${isCrit ? ' with Yemenite Critical Heat' : ''}`;
+      const paid = chargePlayer(state, player, rent, prop.ownerId, reason, events);
       if (paid) state.phase = 'postRoll';
       break;
     }
@@ -1149,7 +1207,7 @@ function finalizeAuction(state: GameState, events: GameEvent[]): void {
       });
       pushLog(
         state,
-        `${winner.name} won ${tile.name} at auction for ₪${auction.highestBid}!`,
+        `${winner.name} paid ₪${auction.highestBid} to the bank to buy ${tile.name} at auction.`,
         'money',
       );
       if (state.settings.roguelikeMode) {
@@ -1157,9 +1215,19 @@ function finalizeAuction(state: GameState, events: GameEvent[]): void {
         const rebate = Math.floor((auction.highestBid * percent) / 100);
         if (rebate > 0) {
           winner.cash += rebate;
-          pushLog(state, `${winner.name} received ₪${rebate} Hafla Hype Cashback!`, 'money');
+          pushLog(
+            state,
+            `${winner.name} received ₪${rebate} from the bank (Hafla Hype Cashback for ${tile.name}).`,
+            'money',
+          );
         }
       }
+    } else {
+      pushLog(
+        state,
+        `Auction for ${tile.name} ended without a sale. The winning bid of ₪${auction.highestBid} was not charged.`,
+        'info',
+      );
     }
   } else {
     events.push({
@@ -1240,6 +1308,12 @@ export function startGame(
     next,
     `The kitchen is open! ${next.players.length} chefs compete. ${firstPlayer.name} goes first!`,
     'info',
+  );
+  const chefNames = next.players.map((player) => player.name).join(', ');
+  pushLog(
+    next,
+    `The bank gave ₪${next.settings.startingCash} each in opening cash to ${chefNames}.`,
+    'money',
   );
 
   if (next.settings.roguelikeMode) {
@@ -1357,7 +1431,7 @@ export function rerollDice(
 
   const dashMsg =
     turboBonus > 0
-      ? `${player.name} used Fated Dash! (+₪${turboBonus} Ayalon Nitro)`
+      ? `${player.name} used Fated Dash and received ₪${turboBonus} from the bank (Ayalon Nitro).`
       : `${player.name} used Fated Dash to reroll!`;
   const dashEvents: GameEvent[] = [
     {
@@ -1367,7 +1441,7 @@ export function rerollDice(
       message: dashMsg,
     },
   ];
-  pushLog(next, dashMsg, 'info');
+  pushLog(next, dashMsg, turboBonus > 0 ? 'money' : 'info');
 
   next.phase = 'preRoll';
   const rollRes = rollDice(next, playerId, forcedDice, forcedCard, rng);
@@ -1536,14 +1610,20 @@ export function rollDice(
         player,
         bailCost,
         null,
-        'Mandatory Misrad HaBriut bail',
+        'Mandatory Misrad HaBriut bail after the third failed roll',
         events,
         false,
       );
       if (!paid) {
         return { state: next, events };
       }
-      pushLog(next, `${player.name} paid ₪${bailCost} bail on 3rd turn and moved ${total}`, 'info');
+      if (bailCost === 0) {
+        pushLog(
+          next,
+          `${player.name}'s mandatory Misrad HaBriut bail was waived by Burekas Bribe.`,
+          'info',
+        );
+      }
       completeForwardRoll(next, player, total, lapsBefore, events, forcedCard, rng, now);
       return { state: next, events };
     }
@@ -1572,7 +1652,7 @@ export function rollDice(
           if (zapped > 0) {
             rival.cash -= zapped;
             player.cash += zapped;
-            const zapMsg = `${player.name}'s Mango Thunderbolt zapped ${rival.name} for ₪${zapped}!`;
+            const zapMsg = `${player.name} took ₪${zapped} from ${rival.name} (Mango Thunderbolt for rolling doubles).`;
             events.push({
               type: 'lightningZap',
               playerId: player.id,
@@ -1587,7 +1667,7 @@ export function rollDice(
       }
       if (next.activeMutator?.id === 'haflaNight') {
         player.cash += HAFLA_VALUES.haflaNight;
-        const haflaMsg = `${player.name} earned +₪${HAFLA_VALUES.haflaNight} from 90s Hafla Night Doubles!`;
+        const haflaMsg = `${player.name} received ₪${HAFLA_VALUES.haflaNight} from the bank for rolling doubles (90s Hafla Night).`;
         events.push({
           type: 'toast',
           playerId: player.id,
@@ -1601,7 +1681,7 @@ export function rollDice(
     const luckyCash = getBoonValue(player.boons, 'luckySeven');
     player.cash += luckyCash;
     player.doublesCount = 0;
-    const luckyMsg = `${player.name} rolled a Lucky 7! (+₪${luckyCash})`;
+    const luckyMsg = `${player.name} received ₪${luckyCash} from the bank for rolling a 7 (Lucky Sheva Sprint).`;
     events.push({
       type: 'toast',
       playerId: player.id,
@@ -1652,7 +1732,11 @@ function finalizeMinigame(
     loser.cash -= transferred;
     winner.cash += transferred;
 
-    summary = `${def.emoji} ${winner.name} defeated ${loser.name} in ${def.name} (${Math.max(challengerScore, opponentScore)}–${Math.min(challengerScore, opponentScore)}) and won ₪${transferred}!`;
+    const result = `${def.emoji} ${winner.name} defeated ${loser.name} in ${def.name} (${Math.max(challengerScore, opponentScore)}–${Math.min(challengerScore, opponentScore)}).`;
+    summary =
+      transferred > 0
+        ? `${result} ${loser.name} paid ₪${transferred} to ${winner.name}${transferred < mg.stake ? ` of the ₪${mg.stake} stake` : ''}.`
+        : `${result} ${loser.name} had no cash to pay the ₪${mg.stake} stake.`;
   } else {
     summary = `${def.emoji} ${challenger.name} & ${opponent.name} tied ${def.name} (${challengerScore}–${opponentScore}). No cash exchanged.`;
   }
@@ -1682,7 +1766,7 @@ function finalizeMinigame(
     amount: transferred,
     message: summary,
   });
-  pushLog(state, summary, winnerId ? 'win' : 'money');
+  pushLog(state, summary, winnerId ? 'win' : 'info');
   continueMovement(state, challenger, mg.movement, events, now, rng);
 }
 
@@ -1787,7 +1871,7 @@ export function buyProperty(state: GameState, playerId: string): EngineResult {
   next.pendingTileIndex = null;
   next.phase = 'postRoll';
 
-  pushLog(next, `${player.name} bought ${tile.name} for ₪${price}!`, 'money');
+  pushLog(next, `${player.name} paid ₪${price} to the bank to buy ${tile.name}.`, 'money');
   return {
     state: next,
     events: [
@@ -1884,7 +1968,11 @@ export function placeBid(
       message: `${bidder.name} bid ₪${amount}`,
     },
   ];
-  pushLog(next, `${bidder.name} bid ₪${amount} on ${getTile(auction.tileIndex).name}`, 'money');
+  pushLog(
+    next,
+    `${bidder.name} bid ₪${amount} on ${getTile(auction.tileIndex).name} (nothing charged yet).`,
+    'info',
+  );
 
   const nonPassed = next.players.filter(
     (p) => !p.bankrupt && !auction.passedPlayerIds.includes(p.id),
@@ -1985,7 +2073,11 @@ export function buildUpgrade(state: GameState, playerId: string, tileIndex: numb
   prop.level += 1;
 
   const label = prop.level === 5 ? 'Shipudiya Palace' : `Pita Basta #${prop.level}`;
-  pushLog(next, `${player.name} built ${label} on ${tile.name} for ₪${cost}`, 'money');
+  pushLog(
+    next,
+    `${player.name} paid ₪${cost} to the bank to build ${label} on ${tile.name}.`,
+    'money',
+  );
 
   return {
     state: next,
@@ -2012,12 +2104,17 @@ export function sellUpgrade(state: GameState, playerId: string, tileIndex: numbe
   const tile = getTile(tileIndex);
   const prop = next.properties[tileIndex];
   const refund = Math.floor(tile.houseCost! / 2);
+  const label = prop.level === 5 ? 'Shipudiya Palace' : `Pita Basta #${prop.level}`;
 
   prop.level -= 1;
   player.cash += refund;
 
   const events: GameEvent[] = [];
-  pushLog(next, `${player.name} sold an upgrade on ${tile.name} for ₪${refund}`, 'money');
+  pushLog(
+    next,
+    `${player.name} received ₪${refund} from the bank for selling ${label} on ${tile.name}.`,
+    'money',
+  );
   trySettleDebt(next, events);
 
   return { state: next, events };
@@ -2043,7 +2140,11 @@ export function mortgageProperty(
   player.cash += payout;
 
   const events: GameEvent[] = [];
-  pushLog(next, `${player.name} mortgaged ${tile.name} for ₪${payout}`, 'money');
+  pushLog(
+    next,
+    `${player.name} received ₪${payout} from the bank for mortgaging ${tile.name}.`,
+    'money',
+  );
   trySettleDebt(next, events);
 
   return { state: next, events };
@@ -2068,7 +2169,13 @@ export function unmortgageProperty(
   player.cash -= cost;
   prop.mortgaged = false;
 
-  pushLog(next, `${player.name} unmortgaged ${tile.name} for ₪${cost}`, 'money');
+  const interest = cost - mortgagePrincipal(tile);
+  const interestDetail = interest > 0 ? `, including ₪${interest} interest` : ', with no interest';
+  pushLog(
+    next,
+    `${player.name} paid ₪${cost} to the bank to unmortgage ${tile.name}${interestDetail}.`,
+    'money',
+  );
   return {
     state: next,
     events: [
@@ -2109,7 +2216,11 @@ export function payBail(state: GameState, playerId: string): EngineResult {
   player.inJail = false;
   player.jailTurns = 0;
 
-  pushLog(next, `${player.name} paid ₪${bailCost} bail and passed audit!`, 'money');
+  const message =
+    bailCost > 0
+      ? `${player.name} paid ₪${bailCost} to the bank for voluntary Misrad HaBriut bail.`
+      : `${player.name}'s Misrad HaBriut bail was waived by Burekas Bribe.`;
+  pushLog(next, message, bailCost > 0 ? 'money' : 'info');
   return {
     state: next,
     events: [
@@ -2117,7 +2228,7 @@ export function payBail(state: GameState, playerId: string): EngineResult {
         type: 'toast',
         playerId,
         amount: bailCost,
-        message: `${player.name} paid ₪${bailCost} bail!`,
+        message,
       },
     ],
   };
@@ -2327,7 +2438,15 @@ export function respondTrade(
       message: `${fromPlayer.name} and ${toPlayer.name} completed a trade!`,
     },
   ];
-  pushLog(next, `${fromPlayer.name} and ${toPlayer.name} completed a trade!`, 'trade');
+  const payments: string[] = [];
+  if (trade.offeredCash > 0) {
+    payments.push(`${fromPlayer.name} paid ₪${trade.offeredCash} to ${toPlayer.name}`);
+  }
+  if (trade.requestedCash > 0) {
+    payments.push(`${toPlayer.name} paid ₪${trade.requestedCash} to ${fromPlayer.name}`);
+  }
+  const details = payments.length > 0 ? `${payments.join('; ')}.` : 'No cash changed hands.';
+  pushLog(next, `${fromPlayer.name} and ${toPlayer.name} completed a trade. ${details}`, 'trade');
   trySettleDebt(next, events);
 
   return { state: next, events };
@@ -2374,12 +2493,13 @@ export function declareBankruptcy(state: GameState, playerId: string): EngineRes
   const player = findPlayer(next, playerId)!;
   const creditorId = next.debt?.playerId === playerId ? next.debt.creditorId : null;
   const creditor = creditorId ? findPlayer(next, creditorId) : undefined;
+  const remainingCash = Math.max(0, player.cash);
 
   player.bankrupt = true;
   player.doublesCount = 0;
 
   if (creditor && !creditor.bankrupt) {
-    creditor.cash += Math.max(0, player.cash);
+    creditor.cash += remainingCash;
     creditor.getOutOfJailCards += player.getOutOfJailCards;
     player.cash = 0;
     player.getOutOfJailCards = 0;
@@ -2391,7 +2511,7 @@ export function declareBankruptcy(state: GameState, playerId: string): EngineRes
     }
     pushLog(
       next,
-      `${player.name} went bankrupt! All assets transferred to ${creditor.name}.`,
+      `${player.name} went bankrupt. ${remainingCash > 0 ? `₪${remainingCash} in remaining cash went to ${creditor.name}.` : `No cash remained to transfer to ${creditor.name}.`}`,
       'danger',
     );
   } else {
@@ -2404,7 +2524,11 @@ export function declareBankruptcy(state: GameState, playerId: string): EngineRes
         prop.mortgaged = false;
       }
     }
-    pushLog(next, `${player.name} declared bankruptcy and left the kitchen!`, 'danger');
+    pushLog(
+      next,
+      `${player.name} went bankrupt. ${remainingCash > 0 ? `₪${remainingCash} in remaining cash was removed from play.` : 'No cash remained to remove from play.'}`,
+      'danger',
+    );
   }
 
   next.debt = null;

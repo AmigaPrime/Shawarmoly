@@ -30,6 +30,7 @@ import {
   resolveExpiredMinigame,
   respondTrade,
   rollDice,
+  seatHumanPlayer,
   sellUpgrade,
   startGame,
   submitMinigameScore,
@@ -50,6 +51,7 @@ import {
   BOARD_SIZE,
   BOON_REROLLS_PER_OFFER,
   DEFAULT_STARTING_CASH,
+  FREE_PARKING_POT_CAP,
   FREE_PARKING_TILE_INDEX,
   GO_TO_JAIL_TILE_INDEX,
   JAIL_BAIL,
@@ -94,6 +96,93 @@ function setupPlayingGame(
 function getOrderedIds(state: GameState): string[] {
   return [...state.turnOrder];
 }
+
+describe('Cash history', () => {
+  it('records opening and late-join allowances, not lobby balances', () => {
+    const lobby = createInitialGameState('TEST', 'p1', {
+      startingCash: 1200,
+      roguelikeMode: false,
+    });
+    seatHumanPlayer(lobby, 'p1', 'Host', 'chef-hat');
+    seatHumanPlayer(lobby, 'p2', 'Guest', 'pita-wrap');
+    expect(lobby.logs).toEqual([]);
+
+    lobby.settings.startingCash = 1800;
+    const state = startGame(lobby, 'p1').state;
+    expect(state.logs.filter(({ tone }) => tone === 'money').map(({ text }) => text)).toEqual([
+      'The bank gave ₪1800 each in opening cash to Host, Guest.',
+    ]);
+    seatHumanPlayer(state, 'p3', 'Late Chef', PIECE_CATALOG[2]!.id);
+    expect(cashOf(state, 'p3')).toBe(1800);
+    expect(state.logs.at(-1)?.text).toBe(
+      'Late Chef received ₪1800 from the bank as a late-join allowance.',
+    );
+  });
+
+  it('keeps exactly the latest 500 entries in chronological order', () => {
+    const state = setupPlayingGame();
+    const chef = getCurrentPlayer(state)!;
+    state.logs = Array.from({ length: 500 }, (_, i) => ({
+      id: `old-${i}`,
+      timestamp: i,
+      text: `Entry ${i}`,
+      tone: 'info',
+    }));
+    const rolled = rollDice(state, chef.id, [1, 2]).state;
+    expect(rolled.logs).toHaveLength(500);
+    expect(rolled.logs.slice(0, -1)).toEqual(state.logs.slice(1));
+    expect(rolled.logs.at(-1)?.text).toBe(`${chef.name} rolled 1 + 2 = 3`);
+  });
+
+  it('records the actual tax split when the pot is near capacity, full, or disabled', () => {
+    const state = setupPlayingGame(3, DEFAULT_STARTING_CASH, true);
+    const payer = getCurrentPlayer(state)!;
+    const [siphoner, rival] = state.players.filter((player) => player.id !== payer.id);
+    siphoner!.boons = [createBoonInstance('taxSiphon', 'common')];
+    rival!.boons = [createBoonInstance('taxSiphon', 'rare')];
+    state.phase = 'preRoll';
+    state.activeMutator = null;
+    state.freeParkingPot = FREE_PARKING_POT_CAP - 5;
+
+    const rolled = rollDice(state, payer.id, [1, 3]).state;
+    const siphons = `₪6 to ${siphoner!.name} (Amba Siphon); ₪10 to ${rival!.name} (Amba Siphon)`;
+    const tax = `${payer.name} paid ₪200 in tax (${getTile(4).name}): ${siphons};`;
+    expect(rolled.freeParkingPot).toBe(FREE_PARKING_POT_CAP);
+    expect(cashOf(rolled, siphoner!.id)).toBe(siphoner!.cash + 6);
+    expect(cashOf(rolled, rival!.id)).toBe(rival!.cash + 10);
+    expect(rolled.logs.at(-1)?.text).toBe(
+      `${tax} ₪5 deposited in the Free Amba & Chips Pot; ₪179 kept by the bank.`,
+    );
+
+    for (const freeParkingPot of [true, false]) {
+      rolled.settings.freeParkingPot = freeParkingPot;
+      rolled.freeParkingPot = freeParkingPot ? FREE_PARKING_POT_CAP : 0;
+      rolled.players.find((player) => player.id === payer.id)!.position = 0;
+      rolled.phase = 'preRoll';
+      const next = rollDice(rolled, payer.id, [1, 3]).state;
+      expect(next.freeParkingPot).toBe(rolled.freeParkingPot);
+      expect(next.logs.at(-1)?.text).toBe(
+        `${tax} nothing added to the Free Amba & Chips Pot; ₪184 kept by the bank.`,
+      );
+    }
+  });
+
+  it('does not claim an unavailable creditor received a deducted rent payment', () => {
+    const state = setupPlayingGame(3);
+    const payer = getCurrentPlayer(state)!;
+    const creditor = state.players.find((player) => player.id !== payer.id)!;
+    const tile = getTile(3);
+    state.properties[tile.index]!.ownerId = creditor.id;
+    creditor.bankrupt = true;
+    const rent = calculateRent(state, tile.index, 3);
+    const next = rollDice(state, payer.id, [1, 2]).state;
+    expect(cashOf(next, payer.id)).toBe(payer.cash - rent);
+    expect(cashOf(next, creditor.id)).toBe(creditor.cash);
+    expect(next.logs.at(-1)?.text).toBe(
+      `₪${rent} was deducted from ${payer.name} (Rent for ${tile.name}), but ${creditor.name} was unavailable, so the cash was removed from play.`,
+    );
+  });
+});
 
 describe('Match closing and balance invariants', () => {
   it('closes after the entire final round and shares exact ties without favoring a seat', () => {
@@ -177,10 +266,16 @@ describe('Match closing and balance invariants', () => {
     const paid = rolled.events.find((event) => event.type === 'rentPaid')!;
     expect(paid.amount).toBeGreaterThan(levelFour);
     expect(paid.amount).toBeLessThanOrEqual(325);
+    expect(rolled.state.logs.at(-1)?.text).toBe(
+      `${getCurrentPlayer(state)!.name} paid ₪${paid.amount} to ${chef.name} (Rent for ${getTile(39).name} with Yemenite Critical Heat).`,
+    );
     const cashBefore = rolled.state.players.find((player) => player.id === owner)!.cash;
     const next = endTurn(rolled.state, payer).state;
     expect(next.players.find((player) => player.id === owner)!.cash - cashBefore).toBe(
       MAX_PASSIVE_INCOME,
+    );
+    expect(next.logs.at(-1)?.text).toBe(
+      `${chef.name} received ₪${MAX_PASSIVE_INCOME} from the bank in Royal Spit Royalties.`,
     );
   });
 
@@ -195,12 +290,20 @@ describe('Match closing and balance invariants', () => {
     chef.cash = 199;
     const before = rollDice(state, payer, [1, 2]).state;
     expect(before.freeParkingPot).toBe(0);
+    expect(cashOf(before, payer)).toBe(199);
+    expect(before.logs.at(-1)?.text).toBe(
+      `${chef.name} owes ₪200 to the bank (${getTile(4).name}). No cash paid yet; funds must be raised.`,
+    );
     const rivalCash = () => before.players.filter((p) => p.id !== payer).map((p) => p.cash);
     expect(rivalCash()).toEqual(Array<number>(7).fill(1500));
     before.players.find((player) => player.id === payer)!.cash = 200;
     expect(trySettleDebt(before, [])).toBe(true);
     expect(before.freeParkingPot).toBe(151);
     expect(rivalCash()).toEqual(Array<number>(7).fill(1507));
+    expect(before.logs.at(-1)?.text).toContain(`${chef.name} settled a debt of ₪200 in tax`);
+    expect(before.logs.at(-1)?.text).toContain(
+      '₪151 deposited in the Free Amba & Chips Pot; nothing kept by the bank.',
+    );
   });
 });
 
@@ -298,6 +401,9 @@ describe('Dice Rolling, Passing GO, Buying, Doubles & Jail', () => {
     const updatedPlayer = state.players.find((p) => p.id === activeId)!;
     expect(updatedPlayer.position).toBe(1);
     expect(updatedPlayer.cash).toBe(cashBefore + PASS_GO_BONUS);
+    expect(state.logs.at(-1)?.text).toContain(
+      `passed Tahana Merkazit (GO) and collected ₪${PASS_GO_BONUS} from the bank`,
+    );
     expect(state.phase).toBe('awaitingBuyDecision');
     expect(state.pendingTileIndex).toBe(1);
 
@@ -310,6 +416,9 @@ describe('Dice Rolling, Passing GO, Buying, Doubles & Jail', () => {
       cashBefore + PASS_GO_BONUS - tile1Price,
     );
     expect(state.phase).toBe('postRoll');
+    expect(state.logs.at(-1)?.text).toBe(
+      `${activePlayer.name} paid ₪${tile1Price} to the bank to buy ${getTile(1).name}.`,
+    );
 
     // Exact landing on GO with doubleGoBonus=true + random roll without forcedDice
     state.settings.doubleGoBonus = true;
@@ -319,6 +428,9 @@ describe('Dice Rolling, Passing GO, Buying, Doubles & Jail', () => {
     const exactGo = rollDice(state, activeId, [2, 2]);
     expect(exactGo.state.players.find((p) => p.id === activeId)!.cash).toBe(
       preDoubleGoCash + PASS_GO_BONUS * 2,
+    );
+    expect(exactGo.state.logs.at(-1)?.text).toBe(
+      `${activePlayer.name} landed on Tahana Merkazit (GO) and collected ₪${PASS_GO_BONUS * 2} from the bank (₪${PASS_GO_BONUS * 2} double-GO reward).`,
     );
 
     // Random dice roll (no forcedDice)
@@ -379,6 +491,9 @@ describe('Dice Rolling, Passing GO, Buying, Doubles & Jail', () => {
     expect(player.inJail).toBe(false);
     expect(player.cash).toBe(startCash - JAIL_BAIL);
     expect(state.phase).toBe('preRoll');
+    expect(state.logs.at(-1)?.text).toBe(
+      `${player.name} paid ₪${JAIL_BAIL} to the bank for voluntary Misrad HaBriut bail.`,
+    );
 
     // 2) Clean Audit Pass (Get Out of Jail Free card)
     state = setupPlayingGame(2);
@@ -430,6 +545,9 @@ describe('Dice Rolling, Passing GO, Buying, Doubles & Jail', () => {
     expect(player.inJail).toBe(false);
     expect(player.cash).toBe(cashBeforeForced - JAIL_BAIL);
     expect(player.position).toBe(JAIL_TILE_INDEX + 4);
+    expect(state.logs.filter(({ text }) => text.includes('bail')).map(({ text }) => text)).toEqual([
+      `${player.name} paid ₪${JAIL_BAIL} to the bank (Mandatory Misrad HaBriut bail after the third failed roll).`,
+    ]);
 
     // 6) 3rd failed roll with insufficient cash enters debt phase
     state = setupPlayingGame(2);
@@ -441,6 +559,8 @@ describe('Dice Rolling, Passing GO, Buying, Doubles & Jail', () => {
     state = rollDice(state, pId, [1, 3]).state;
     expect(state.phase).toBe('debt');
     expect(state.debt?.amountOwed).toBe(JAIL_BAIL);
+    expect(cashOf(state, pId)).toBe(10);
+    expect(state.logs.at(-1)?.text).toContain(`owes ₪${JAIL_BAIL} to the bank`);
   });
 
   it('sends player to jail when landing on Failed Health Audit (tile 30) and handles Just Visiting / GO', () => {
@@ -510,10 +630,15 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
 
     state.properties[1]!.ownerId = p1;
     state.properties[3]!.ownerId = p1;
+    const chefName = getCurrentPlayer(state)!.name;
+    const tile = getTile(1);
 
     expect(canBuildUpgrade(state, p1, 1).ok).toBe(true);
     state = buildUpgrade(state, p1, 1).state;
     expect(state.properties[1]!.level).toBe(1);
+    expect(state.logs.at(-1)?.text).toBe(
+      `${chefName} paid ₪${tile.houseCost} to the bank to build Pita Basta #1 on ${tile.name}.`,
+    );
 
     // Cannot build level 2 on tile 1 while tile 3 is still level 0
     expect(canBuildUpgrade(state, p1, 1).ok).toBe(false);
@@ -533,6 +658,9 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     // Cannot sell tile 3 twice while tile 1 is higher; must sell evenly
     expect(canMortgage(state, p1, 1).ok).toBe(false);
     state = sellUpgrade(state, p1, 1).state;
+    expect(state.logs.at(-1)?.text).toBe(
+      `${chefName} received ₪${Math.floor(tile.houseCost! / 2)} from the bank for selling Shipudiya Palace on ${tile.name}.`,
+    );
     expect(canSellUpgrade(state, p1, 1).ok).toBe(false);
     expect(canSellUpgrade(state, p1, 3).ok).toBe(true);
 
@@ -552,6 +680,9 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     state = mortgageProperty(state, p1, 1).state;
     expect(state.properties[1]!.mortgaged).toBe(true);
     expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashBeforeMortgage + mv);
+    expect(state.logs.at(-1)?.text).toBe(
+      `${chefName} received ₪${mv} from the bank for mortgaging ${tile.name}.`,
+    );
 
     // Cannot build in mortgaged district
     expect(canBuildUpgrade(state, p1, 3).reason).toContain('mortgaged');
@@ -561,6 +692,9 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     expect(state.properties[1]!.mortgaged).toBe(false);
     expect(state.players.find((p) => p.id === p1)!.cash).toBe(
       cashBeforeMortgage + mv - Math.ceil(mv * 1.1),
+    );
+    expect(state.logs.at(-1)?.text).toBe(
+      `${chefName} paid ₪${Math.ceil(mv * 1.1)} to the bank to unmortgage ${tile.name}, including ₪${Math.ceil(mv * 0.1)} interest.`,
     );
 
     // Check error paths on build/sell/mortgage/unmortgage
@@ -713,6 +847,12 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
 
     // Bids and passes
     state = placeBid(state, a2, 40, now + 100).state;
+    const firstBid = state.logs.at(-1)!;
+    expect(firstBid.tone).toBe('info');
+    expect(firstBid.text).toBe(
+      `${state.players.find((p) => p.id === a2)!.name} bid ₪40 on ${getTile(1).name} (nothing charged yet).`,
+    );
+    expect(cashOf(state, a2)).toBe(DEFAULT_STARTING_CASH);
     expect(placeBid(state, a3, 40, now + 150).error).toContain('exceed');
     expect(passAuction(state, a2, now + 160).error).toBe('Highest bidder cannot pass');
 
@@ -726,6 +866,10 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     expect(state.auction).toBeNull();
     expect(state.properties[1]!.ownerId).toBe(a3);
     expect(state.players.find((p) => p.id === a3)!.cash).toBe(DEFAULT_STARTING_CASH - 75);
+    expect(state.logs.at(-1)?.text).toBe(
+      `${state.players.find((p) => p.id === a3)!.name} paid ₪75 to the bank to buy ${getTile(1).name} at auction.`,
+    );
+    expect(cashOf(state, a2)).toBe(DEFAULT_STARTING_CASH);
 
     // Test 2-player auto-win on first bid after other player passed
     let stateAuto = setupPlayingGame(2);
@@ -754,6 +898,13 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     state2 = declineProperty(state2, b1, 1000).state;
     state2 = placeBid(state2, b2, 55, 1100).state;
     const expiry = state2.auction!.endsAt + 10;
+    const insolventBidder = structuredClone(state2);
+    insolventBidder.players.find((p) => p.id === b2)!.cash = 20;
+    const unsold = resolveExpiredAuction(insolventBidder, expiry).state;
+    expect(cashOf(unsold, b2)).toBe(20);
+    expect(unsold.logs.at(-1)?.text).toBe(
+      `Auction for ${getTile(3).name} ended without a sale. The winning bid of ₪55 was not charged.`,
+    );
     state2 = resolveExpiredAuction(state2, expiry).state;
     expect(state2.phase).toBe('postRoll');
     expect(state2.properties[3]!.ownerId).toBe(b2);
@@ -874,6 +1025,23 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     expect(state.players.find((p) => p.id === p2)!.cash).toBe(DEFAULT_STARTING_CASH + 100 - 25);
     expect(state.players.find((p) => p.id === p1)!.getOutOfJailCards).toBe(0);
     expect(state.players.find((p) => p.id === p2)!.getOutOfJailCards).toBe(1);
+    const senderName = state.players.find((p) => p.id === p1)!.name;
+    const recipientName = state.players.find((p) => p.id === p2)!.name;
+    expect(state.logs.at(-1)?.text).toBe(
+      `${senderName} and ${recipientName} completed a trade. ${senderName} paid ₪100 to ${recipientName}; ${recipientName} paid ₪25 to ${senderName}.`,
+    );
+
+    state = proposeTrade(state, p1, {
+      ...baseOffer,
+      offeredCash: 0,
+      offeredJailCards: 0,
+      offeredProperties: [6],
+      requestedProperties: [1],
+    }).state;
+    state = respondTrade(state, p2, state.activeTrade!.id, true).state;
+    expect(state.logs.at(-1)?.text).toBe(
+      `${senderName} and ${recipientName} completed a trade. No cash changed hands.`,
+    );
   });
 
   it('handles debt settlement (mortgage, sellUpgrade, bank debt, tax debt) and bankruptcy (bank & creditor, 2p & 3p)', () => {
@@ -893,6 +1061,12 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     expect(state.phase).toBe('debt');
     expect(state.debt?.amountOwed).toBe(842);
     expect(state.debt?.creditorId).toBe(p2);
+    const ownerName = state.players.find((p) => p.id === p2)!.name;
+    expect(cashOf(state, p1)).toBe(792);
+    expect(cashOf(state, p2)).toBe(DEFAULT_STARTING_CASH);
+    expect(state.logs.at(-1)?.text).toBe(
+      `${player1.name} owes ₪842 to ${ownerName} (Rent for ${getTile(39).name}). No cash paid yet; funds must be raised.`,
+    );
 
     // trySettleDebt returns false when cash is still too low
     expect(trySettleDebt(state, [])).toBe(false);
@@ -901,6 +1075,10 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     expect(state.debt).toBeNull();
     expect(state.phase).toBe('postRoll');
     expect(state.players.find((p) => p.id === p1)!.cash).toBe(50);
+    expect(cashOf(state, p2)).toBe(DEFAULT_STARTING_CASH + 842);
+    expect(state.logs.at(-1)?.text).toBe(
+      `${player1.name} settled a debt of ₪842 to ${ownerName} (Rent for ${getTile(39).name}).`,
+    );
 
     // trySettleDebt returns false when not in debt phase
     expect(trySettleDebt(state, [])).toBe(false);
@@ -932,10 +1110,24 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     state2.players.find((p) => p.id === b1)!.position = 36;
 
     state2 = rollDice(state2, b1, [1, 2]).state;
+    const bankruptName = getCurrentPlayer(state2)!.name;
+    const creditor = state2.players.find((p) => p.id === b2)!;
+    const emptyBankrupt = structuredClone(state2);
+    emptyBankrupt.players.find((p) => p.id === b1)!.cash = 0;
+    const emptyResult = declareBankruptcy(emptyBankrupt, b1).state;
+    expect(cashOf(emptyResult, b2)).toBe(creditor.cash);
+    expect(emptyResult.logs.filter(({ tone }) => tone === 'danger').at(-1)?.text).toBe(
+      `${bankruptName} went bankrupt. No cash remained to transfer to ${creditor.name}.`,
+    );
     const res = declareBankruptcy(state2, b1);
     state2 = res.state;
     expect(state2.players.find((p) => p.id === b1)!.bankrupt).toBe(true);
     expect(state2.properties[1]!.ownerId).toBe(b2);
+    expect(cashOf(state2, b1)).toBe(0);
+    expect(cashOf(state2, b2)).toBe(creditor.cash + 100);
+    expect(state2.logs.filter(({ tone }) => tone === 'danger').at(-1)?.text).toBe(
+      `${bankruptName} went bankrupt. ₪100 in remaining cash went to ${creditor.name}.`,
+    );
     expect(state2.status).toBe('finished');
     expect(state2.winnerId).toBe(b2);
     expect(res.events.some((e) => e.type === 'gameWon')).toBe(true);
@@ -962,6 +1154,10 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     expect(res3.state.activeTrade).toBeNull();
     expect(res3.state.properties[1]!.ownerId).toBeNull();
     expect(res3.state.properties[1]!.level).toBe(0);
+    expect(cashOf(res3.state, c1)).toBe(0);
+    expect(res3.state.logs.filter(({ tone }) => tone === 'danger').at(-1)?.text).toBe(
+      `${getCurrentPlayer(state3)!.name} went bankrupt. ₪${DEFAULT_STARTING_CASH} in remaining cash was removed from play.`,
+    );
     expect([c2, c3]).toContain(getCurrentPlayer(res3.state)!.id);
 
     // 5) endTurn skips a bankrupt player in a 3-player game
@@ -991,6 +1187,9 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     expect(state.players.find((p) => p.id === p1)!.position).toBe(FREE_PARKING_TILE_INDEX);
     expect(state.freeParkingPot).toBe(0);
     expect(state.players.find((p) => p.id === p1)!.cash).toBe(DEFAULT_STARTING_CASH);
+    expect(state.logs.at(-1)?.text).toBe(
+      `${player1.name} scooped ₪200 from the Free Amba & Chips Pot!`,
+    );
 
     // Landing on tile 20 when pot is 0 still goes to postRoll
     state.players.find((p) => p.id === p1)!.position = 17;
@@ -999,7 +1198,7 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     expect(state.phase).toBe('postRoll');
   });
 
-  it('resolves ALL Chance & Community CardEffect kinds deterministically plus random draws and log cap > 60', () => {
+  it('resolves all Chance & Community CardEffect kinds deterministically plus random draws', () => {
     const makeCard = (deck: 'chance' | 'community', effect: GameCard['effect']): GameCard => ({
       id: `test-${effect.kind}`,
       deck,
@@ -1024,14 +1223,17 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     // 1. money positive & negative (paid & debt)
     let s = setupPlayingGame(2);
     let p1 = getCurrentPlayer(s)!.id;
+    const cardDrawer = getCurrentPlayer(s)!.name;
     s.players.find((p) => p.id === p1)!.position = 4;
     s = rollDice(s, p1, [1, 2], makeCard('chance', { kind: 'money', amount: 150 })).state;
     expect(s.players.find((p) => p.id === p1)!.cash).toBe(DEFAULT_STARTING_CASH + 150);
+    expect(s.logs.at(-1)?.text).toBe(`${cardDrawer} received ₪150 from the bank ("Test money").`);
 
     s.phase = 'preRoll';
     s.players.find((p) => p.id === p1)!.position = 4;
     s = rollDice(s, p1, [1, 2], makeCard('chance', { kind: 'money', amount: -50 })).state;
     expect(s.players.find((p) => p.id === p1)!.cash).toBe(DEFAULT_STARTING_CASH + 100);
+    expect(s.logs.at(-1)?.text).toBe(`${cardDrawer} paid ₪50 to the bank (Test money).`);
 
     s.phase = 'preRoll';
     s.players.find((p) => p.id === p1)!.position = 4;
@@ -1134,6 +1336,7 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
       makeCard('chance', { kind: 'repairs', perStand: 25, perFlagship: 100 }),
     ).state;
     expect(s.players.find((p) => p.id === p1)!.cash).toBe(DEFAULT_STARTING_CASH - 150);
+    expect(s.logs.at(-1)?.text).toContain('paid ₪150 to the bank (Repairs: "Test repairs")');
 
     s.phase = 'preRoll';
     s.players.find((p) => p.id === p1)!.cash = 10;
@@ -1147,45 +1350,87 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     expect(s.phase).toBe('debt');
 
     // 7. payEachPlayer (paid & debt) & collectFromEachPlayer
-    s = setupPlayingGame(2);
-    const [e1, e2] = getOrderedIds(s) as [string, string];
+    s = setupPlayingGame(3);
+    const [e1, e2, e3] = getOrderedIds(s) as [string, string, string];
+    const payerName = getCurrentPlayer(s)!.name;
+    const otherChefs = s.players.filter((p) => p.id !== e1).map((p) => p.name);
     s.players.find((p) => p.id === e1)!.position = 4;
     s = rollDice(s, e1, [1, 2], makeCard('chance', { kind: 'payEachPlayer', amount: 50 })).state;
-    expect(s.players.find((p) => p.id === e1)!.cash).toBe(DEFAULT_STARTING_CASH - 50);
-    expect(s.players.find((p) => p.id === e2)!.cash).toBe(DEFAULT_STARTING_CASH + 50);
+    expect(cashOf(s, e1)).toBe(DEFAULT_STARTING_CASH - 100);
+    expect(cashOf(s, e2)).toBe(DEFAULT_STARTING_CASH + 50);
+    expect(cashOf(s, e3)).toBe(DEFAULT_STARTING_CASH + 50);
+    expect(s.logs.at(-1)?.text).toBe(
+      `${payerName} paid ₪50 each to ${otherChefs.join(', ')} (₪100 total for "Test payEachPlayer").`,
+    );
 
     s.phase = 'preRoll';
     s.players.find((p) => p.id === e1)!.cash = 10;
     s.players.find((p) => p.id === e1)!.position = 4;
     s = rollDice(s, e1, [1, 2], makeCard('chance', { kind: 'payEachPlayer', amount: 50 })).state;
     expect(s.phase).toBe('debt');
+    expect(cashOf(s, e1)).toBe(10);
+    expect(s.debt?.creditorId).toBeNull();
+    expect(s.logs.at(-1)?.text).toBe(
+      `${payerName} owes ₪100 to the bank (Test payEachPlayer). No cash paid yet; funds must be raised.`,
+    );
+    s.players.find((p) => p.id === e1)!.cash = 100;
+    expect(trySettleDebt(s, [])).toBe(true);
+    expect(cashOf(s, e1)).toBe(0);
+    expect(cashOf(s, e2)).toBe(DEFAULT_STARTING_CASH + 50);
+    expect(cashOf(s, e3)).toBe(DEFAULT_STARTING_CASH + 50);
+    expect(s.logs.at(-1)?.text).toBe(
+      `${payerName} settled a debt of ₪100 to the bank (Test payEachPlayer).`,
+    );
 
-    s = setupPlayingGame(2);
-    const [f1, f2] = getOrderedIds(s) as [string, string];
+    s = setupPlayingGame(4);
+    const collector = getCurrentPlayer(s)!;
+    const f1 = collector.id;
+    const [partialPayer, fullPayer, brokeChef] = s.players.filter((p) => p.id !== f1);
     s.players.find((p) => p.id === f1)!.position = 0;
-    s.players.find((p) => p.id === f2)!.cash = 30;
+    partialPayer.cash = 30;
+    fullPayer.cash = 50;
+    brokeChef.cash = 0;
     s = rollDice(
       s,
       f1,
       [1, 1],
       makeCard('community', { kind: 'collectFromEachPlayer', amount: 50 }),
     ).state;
-    expect(s.players.find((p) => p.id === f1)!.cash).toBe(DEFAULT_STARTING_CASH + 30);
-    expect(s.players.find((p) => p.id === f2)!.cash).toBe(0);
+    expect(cashOf(s, f1)).toBe(DEFAULT_STARTING_CASH + 80);
+    expect(cashOf(s, partialPayer.id)).toBe(0);
+    expect(cashOf(s, fullPayer.id)).toBe(0);
+    expect(cashOf(s, brokeChef.id)).toBe(0);
+    expect(s.logs.at(-1)?.text).toBe(
+      `${collector.name} collected ₪80 total for "Test collectFromEachPlayer": ₪30 from ${partialPayer.name}; ₪50 from ${fullPayer.name}.`,
+    );
+    s.phase = 'preRoll';
+    s.players.find((p) => p.id === f1)!.position = 0;
+    s = rollDice(
+      s,
+      f1,
+      [1, 1],
+      makeCard('community', { kind: 'collectFromEachPlayer', amount: 50 }),
+    ).state;
+    expect(s.logs.at(-1)).toMatchObject({
+      text: `${collector.name} collected no cash for "Test collectFromEachPlayer".`,
+      tone: 'info',
+    });
 
-    // 8. Also test landing on self-owned property & mortgaged property & >60 logs cap
+    // 8. Landing on a self-owned or mortgaged property charges no rent.
     s = setupPlayingGame(2);
     p1 = getCurrentPlayer(s)!.id;
     s.properties[1]!.ownerId = p1;
     s.properties[3]!.ownerId = getOrderedIds(s)[1]!;
     s.properties[3]!.mortgaged = true;
-    for (let i = 0; i < 65; i++) {
-      s.players.find((p) => p.id === p1)!.position = 0;
-      s.phase = 'preRoll';
-      s = rollDice(s, p1, [1, i % 2 === 0 ? 0 + 1 : 2]).state;
-      // wait: die1=1, die2=1 or 2 -> lands on tile 2 (community) or 3 (mortgaged)
-    }
-    expect(s.logs.length).toBeLessThanOrEqual(60);
+    s.players.find((p) => p.id === p1)!.position = 38;
+    s = rollDice(s, p1, [1, 2]).state;
+    expect(s.phase).toBe('postRoll');
+    expect(cashOf(s, p1)).toBe(DEFAULT_STARTING_CASH + PASS_GO_BONUS);
+    s.players.find((p) => p.id === p1)!.position = 0;
+    s.phase = 'preRoll';
+    s = rollDice(s, p1, [1, 2]).state;
+    expect(s.phase).toBe('postRoll');
+    expect(cashOf(s, p1)).toBe(DEFAULT_STARTING_CASH + PASS_GO_BONUS);
   });
 
   it('chooseBotAction produces valid decisions across ALL phases and edge cases', () => {
@@ -1444,6 +1689,9 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     expect(dashed.state.players.find((p) => p.id === p1)!.rerollTokens).toBe(0);
     expect(dashed.state.players.find((p) => p.id === p1)!.cash).toBe(cashBeforeDash + 8);
     expect(dashed.state.players.find((p) => p.id === p1)!.position).toBe(3);
+    expect(dashed.state.logs.find(({ text }) => text.includes('Ayalon Nitro'))?.text).toBe(
+      `${player1.name} used Fated Dash and received ₪8 from the bank (Ayalon Nitro).`,
+    );
 
     // Without turboReroll -> no bonus cash
     state = dashed.state;
@@ -1536,6 +1784,12 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     );
     expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2Start - 5);
     expect(state.players.find((p) => p.id === p3)!.cash).toBe(p3Start);
+    expect(state.logs.map(({ text }) => text)).toContain(
+      `${pl1.name} took ₪5 from ${pl2.name} (Mangal Drive-By).`,
+    );
+    expect(state.logs.map(({ text }) => text)).toContain(
+      `${pl1.name} passed Tahana Merkazit (GO) and collected ₪${PASS_GO_BONUS + 55} from the bank (₪${PASS_GO_BONUS} GO reward + ₪15 Tahana Encore + ₪40 Amba Flood).`,
+    );
     state = chooseBoon(state, p1, state.pendingBoon!.choices[0]!.id).state;
     expect(state.phase).toBe('awaitingBuyDecision');
 
@@ -1559,6 +1813,12 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     state = zapRes.state;
     expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1BeforeZap + 40);
     expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2BeforeZap - 5);
+    expect(state.logs.map(({ text }) => text)).toContain(
+      `${pl1.name} took ₪5 from ${pl2.name} (Mango Thunderbolt for rolling doubles).`,
+    );
+    expect(state.logs.map(({ text }) => text)).toContain(
+      `${pl1.name} received ₪30 from the bank for rolling doubles (90s Hafla Night).`,
+    );
 
     // Lucky Seven awards cash without extending the turn.
     state.phase = 'postRoll';
@@ -1569,6 +1829,9 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     const cashBefore7 = state.players.find((p) => p.id === p1)!.cash;
     state = rollDice(state, p1, [3, 4]).state;
     expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashBefore7 + 8);
+    expect(state.logs.map(({ text }) => text)).toContain(
+      `${pl1.name} received ₪8 from the bank for rolling a 7 (Lucky Sheva Sprint).`,
+    );
     state = endTurn(state, p1).state;
     expect(getCurrentPlayer(state)!.id).toBe(p2);
   });
@@ -1651,6 +1914,9 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1PreTax - 213);
     expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2PreTax + 6);
     expect(state.freeParkingPot).toBe(200);
+    expect(state.logs.at(-1)?.text).toBe(
+      `${payer.name} paid ₪213 in tax (${getTile(4).name}; Audit Blitz, Burekas Bribe): ₪6 to ${owner.name} (Amba Siphon); ₪200 deposited in the Free Amba & Chips Pot; ₪7 kept by the bank.`,
+    );
 
     // 5. Free jail bail with auditImmunity (payBail + 3rd jail roll)
     state.players.find((p) => p.id === p1)!.inJail = true;
@@ -1659,6 +1925,10 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     state = payBail(state, p1).state;
     expect(state.players.find((p) => p.id === p1)!.inJail).toBe(false);
     expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashPreBail);
+    expect(state.logs.at(-1)).toMatchObject({
+      text: `${payer.name}'s Misrad HaBriut bail was waived by Burekas Bribe.`,
+      tone: 'info',
+    });
 
     state.players.find((p) => p.id === p1)!.inJail = true;
     state.players.find((p) => p.id === p1)!.jailTurns = 2;
@@ -1667,6 +1937,10 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     state = rollDice(state, p1, [1, 2]).state;
     expect(state.players.find((p) => p.id === p1)!.inJail).toBe(false);
     expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashPre3rd);
+    expect(state.logs.at(-1)).toMatchObject({
+      text: `${payer.name}'s mandatory Misrad HaBriut bail was waived by Burekas Bribe.`,
+      tone: 'info',
+    });
 
     // 6. cardBonus
     state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('cardBonus', 'common')];
@@ -1681,6 +1955,10 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
       effect: { kind: 'money', amount: 25 },
     }).state;
     expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashPreCard + 8 + 25);
+    expect(state.logs.slice(-2).map(({ text }) => text)).toEqual([
+      `${payer.name} received ₪8 from the bank (Golden Pickle Jar for drawing "Bonus").`,
+      `${payer.name} received ₪25 from the bank ("Bonus").`,
+    ]);
 
     // 7. Shuk Haggler reduces interest, not the principal; recycling cannot create cash.
     state.properties[6]!.ownerId = p1;
@@ -1692,6 +1970,9 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     expect(getPlayerNetWorth(state, p1)).toBe(worthBeforeMortgage);
     state = unmortgageProperty(state, p1, 6).state;
     expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashPreMort - 3);
+    expect(state.logs.at(-1)?.text).toBe(
+      `${payer.name} paid ₪53 to the bank to unmortgage ${getTile(6).name}, including ₪3 interest.`,
+    );
 
     // 8. auctionRebate
     state.players.find((p) => p.id === p2)!.boons = [createBoonInstance('auctionRebate', 'common')];
@@ -1703,6 +1984,10 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     state = placeBid(state, p2, 50, 1050).state;
     state = passAuction(state, p1, 1100).state;
     expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2PreAuc - 48);
+    expect(state.logs.slice(-2).map(({ text }) => text)).toEqual([
+      `${owner.name} paid ₪50 to the bank to buy ${getTile(8).name} at auction.`,
+      `${owner.name} received ₪2 from the bank (Hafla Hype Cashback for ${getTile(8).name}).`,
+    ]);
   });
 
   it('chooses highest-rarity boon in chooseBotAction and returns null on empty choices', () => {
@@ -2009,6 +2294,19 @@ describe('Shawarma Mini-Game Showdowns (Mario Party encounters)', () => {
     expect(cashOf(state, 'b')).toBe(cashB + 9);
     expect(state.lastMinigameResult?.stake).toBe(9);
     expect(state.phase).toBe('awaitingBuyDecision');
+    expect(state.logs.at(-1)?.text).toContain(
+      `Chef a paid ₪9 to Chef b of the ₪${MINIGAME_BASE_STAKE} stake.`,
+    );
+
+    let noCash = startDuel(setupDuelGame(), 3);
+    const noCashId = noCash.minigame!.id;
+    noCash.players.find((p) => p.id === 'a')!.cash = 0;
+    noCash = submitMinigameScore(noCash, 'b', noCashId, 90, 2000).state;
+    noCash = submitMinigameScore(noCash, 'a', noCashId, 10, 2100).state;
+    expect(noCash.lastMinigameResult).toMatchObject({ winnerId: 'b', stake: 0 });
+    expect(noCash.logs.at(-1)?.text).toContain(
+      `Chef a had no cash to pay the ₪${MINIGAME_BASE_STAKE} stake.`,
+    );
   });
 
   it('does not exchange money on a tie', () => {
@@ -2026,6 +2324,7 @@ describe('Shawarma Mini-Game Showdowns (Mario Party encounters)', () => {
     expect(finished.amount).toBe(0);
     expect(finished.playerId).toBe('a');
     expect(finished.targetPlayerId).toBe('b');
+    expect(state.logs.at(-1)?.text).toContain('No cash exchanged.');
   });
 
   it('awards showdown winnings before collecting tax on the landing tile', () => {

@@ -12,6 +12,7 @@ An Overcooked-inspired, cartoony 3D Shawarma-themed Monopoly battle built with *
 - **Real-Time Multiplayer & Serverless Fallback**: WebSocket rooms locally, with automatic HTTP `/api/*` fallback for Vercel serverless hosting.
 - **Edge-to-Edge Mobile Board**: Portrait and landscape both keep the 3D board behind compact, non-scrolling turn controls. Find the roster and secondary tools in the table menu, and opt into fullscreen when the match begins.
 - **Drop-In Multiplayer**: Join an in-progress match through its room code or invite if a seat is free. New chefs start at GO and go after the existing turn order. Refresh the page or reopen the invite in the same browser profile to reclaim your seat.
+- **Game History**: Scroll the activity feed on desktop or open **Table menu → Activity** on mobile. It keeps the latest 500 entries, including who paid or received cash, how much, and why.
 
 ## Match length and balance model
 

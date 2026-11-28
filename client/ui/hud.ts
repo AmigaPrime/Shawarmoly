@@ -10,7 +10,7 @@ import {
 } from '../../shared/constants';
 import { getEffectivePrice } from '../../shared/economy';
 import { getMinigameDefinition } from '../../shared/minigames';
-import type { GameState, PlayerState } from '../../shared/types';
+import type { GameState, LogEntry, PlayerState } from '../../shared/types';
 import type { CameraPreset } from '../three/sceneManager';
 import { FullscreenPrompt } from './fullscreen';
 
@@ -60,6 +60,16 @@ function escapeHtml(text: string): string {
 
 type HudPanel = 'menu' | 'players' | 'activity' | null;
 
+interface HudElements {
+  shell: HTMLElement;
+  topbar: HTMLElement;
+  playersRail: HTMLElement;
+  activityScroll: HTMLElement;
+  activityList: HTMLOListElement;
+  dock: HTMLElement;
+  toastStack: HTMLElement;
+}
+
 function actionLabel(desktop: string, compact: string): string {
   return `<span class="hud-action-desktop">${desktop}</span><span class="hud-action-compact hud-mobile-control">${compact}</span>`;
 }
@@ -67,8 +77,9 @@ function actionLabel(desktop: string, compact: string): string {
 export class HudView {
   private root: HTMLElement;
   private callbacks: HudCallbacks;
-  private shellEl: HTMLElement | null = null;
-  private toastStackEl: HTMLElement | null = null;
+  private elements: HudElements | null = null;
+  private activityFollowsLatest = true;
+  private activityResizeObserver: ResizeObserver | null = null;
   private recentToasts = new Map<string, number>();
   private panel: HudPanel = null;
 
@@ -101,14 +112,14 @@ export class HudView {
       return;
     }
 
-    this.ensureContainer();
-    if (!this.shellEl) return;
-
-    const oldRail = this.shellEl.querySelector('.hud-players-rail');
-    const railScrollTop = oldRail?.scrollTop ?? 0;
-    const focused = this.shellEl.contains(document.activeElement) ? document.activeElement?.id : '';
+    const { shell, topbar, playersRail, activityScroll, activityList, dock } =
+      this.ensureContainer();
+    const railScrollTop = playersRail.scrollTop;
+    const activeElement = document.activeElement;
+    const focused = shell.contains(activeElement) ? activeElement : null;
 
     this.root.classList.remove('is-hidden');
+    this.updateActivity(state.logs, activityScroll, activityList);
 
     const me = state.players.find((p) => p.id === playerId) ?? null;
     const currentTurnPlayerId = state.turnOrder[state.currentTurnIndex];
@@ -264,16 +275,6 @@ export class HudView {
       })
       .join('');
 
-    const recentLogs = state.logs.slice(-5);
-    const logsHtml =
-      recentLogs.length > 0
-        ? recentLogs
-            .map(
-              (entry) => `<div class="log-line tone-${entry.tone}">${escapeHtml(entry.text)}</div>`,
-            )
-            .join('')
-        : `<div class="log-line">Kitchen is open! Roll the dice to start grilling.</div>`;
-
     const myOwnedCount = me ? (ownedByPlayer.get(me.id)?.length ?? 0) : 0;
     const canManage =
       me &&
@@ -291,8 +292,7 @@ export class HudView {
       tradeDisabled,
       animationStatus,
     );
-    this.shellEl.innerHTML = `
-      <div class="hud-topbar">
+    topbar.innerHTML = `
         <div class="hud-mobile-summary hud-mobile-control">
           ${mobileCashHtml}
           <span class="hud-mobile-turn ${turnClasses}" role="status"><span>${mobileTurnInfo}</span></span>
@@ -350,40 +350,17 @@ export class HudView {
             </button>
             ${mobileMenuInfo ? `<div class="hud-mobile-menu-info hud-mobile-control">${mobileMenuInfo}</div>` : ''}
           </div>
-        </div>
-      </div>
-
-      <div class="hud-middle">
-        <div class="hud-left-column">
-          <div class="hud-roster-panel" id="hud-roster-panel">
-            <div class="hud-roster-head hud-mobile-control">
-              <strong>At the table</strong>
-              <button type="button" class="btn btn-cream" id="hud-players-close" aria-label="Close players">×</button>
-            </div>
-            <div class="hud-players-rail" role="group" aria-label="Chefs at the table">${playersHtml}</div>
-          </div>
-          <div class="hud-log-feed" id="hud-activity-panel">
-            <div class="hud-activity-head">
-              <strong>Kitchen activity</strong>
-              <button type="button" class="btn btn-cream" id="hud-activity-close" aria-label="Close activity">×</button>
-            </div>
-            ${logsHtml}
-          </div>
-        </div>
-      </div>
-
-      <div class="hud-bottom-dock">
-        ${dockTrayHtml}
-      </div>
     `;
+    playersRail.innerHTML = playersHtml;
+    dock.innerHTML = dockTrayHtml;
 
     this.setPanel(this.panel);
     this.updateFullscreenLabel();
     this.bindEvents(playerId);
-    this.shellEl.querySelector('.hud-players-rail')?.scrollTo(0, railScrollTop);
-    if (focused) {
-      this.shellEl
-        .querySelector<HTMLElement>(`#${CSS.escape(focused)}`)
+    playersRail.scrollTop = railScrollTop;
+    if (focused?.id && !shell.contains(focused)) {
+      shell
+        .querySelector<HTMLElement>(`#${CSS.escape(focused.id)}`)
         ?.focus({ preventScroll: true });
     }
   }
@@ -403,16 +380,15 @@ export class HudView {
       }
     }
 
-    this.ensureContainer();
-    if (!this.toastStackEl) return;
+    const { toastStack } = this.ensureContainer();
 
     const toast = document.createElement('div');
     toast.className = `hud-toast tone-${tone}`;
     toast.textContent = message;
-    this.toastStackEl.appendChild(toast);
+    toastStack.appendChild(toast);
 
-    while (this.toastStackEl.children.length > 4) {
-      this.toastStackEl.firstElementChild?.remove();
+    while (toastStack.children.length > 4) {
+      toastStack.firstElementChild?.remove();
     }
 
     window.setTimeout(
@@ -429,21 +405,136 @@ export class HudView {
   hide(): void {
     this.root.classList.add('is-hidden');
     this.setPanel(null);
-    if (this.shellEl) {
-      this.shellEl.innerHTML = '';
+    this.activityFollowsLatest = true;
+    if (this.elements) {
+      const { topbar, playersRail, activityList, dock } = this.elements;
+      topbar.replaceChildren();
+      playersRail.replaceChildren();
+      activityList.replaceChildren();
+      dock.replaceChildren();
     }
   }
 
-  private ensureContainer(): void {
-    if (this.shellEl && this.toastStackEl && this.root.contains(this.shellEl)) {
-      return;
-    }
+  private ensureContainer(): HudElements {
+    if (this.elements && this.root.contains(this.elements.shell)) return this.elements;
+
     this.root.innerHTML = `
-      <div class="hud-shell"></div>
+      <div class="hud-shell">
+        <div class="hud-topbar"></div>
+        <div class="hud-middle">
+          <div class="hud-left-column">
+            <div class="hud-roster-panel" id="hud-roster-panel">
+              <div class="hud-roster-head hud-mobile-control">
+                <strong>At the table</strong>
+                <button type="button" class="btn btn-cream" id="hud-players-close" aria-label="Close players">×</button>
+              </div>
+              <div class="hud-players-rail" role="group" aria-label="Chefs at the table"></div>
+            </div>
+            <div class="hud-log-feed" id="hud-activity-panel">
+              <div class="hud-activity-head">
+                <strong id="hud-activity-title">Kitchen activity</strong>
+                <button type="button" class="btn btn-cream hud-mobile-control" id="hud-activity-close" aria-label="Close activity">×</button>
+              </div>
+              <div class="hud-log-scroll" id="hud-activity-history" tabindex="0" role="region" aria-labelledby="hud-activity-title">
+                <ol class="hud-log-list" role="list"></ol>
+                <p class="hud-log-empty">Kitchen is open! Roll the dice to start grilling.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="hud-bottom-dock"></div>
+      </div>
       <div class="hud-toast-stack"></div>
     `;
-    this.shellEl = this.root.querySelector('.hud-shell');
-    this.toastStackEl = this.root.querySelector('.hud-toast-stack');
+    const shell = this.root.querySelector<HTMLElement>('.hud-shell')!;
+    const activityScroll = shell.querySelector<HTMLElement>('#hud-activity-history')!;
+    this.elements = {
+      shell,
+      topbar: shell.querySelector<HTMLElement>('.hud-topbar')!,
+      playersRail: shell.querySelector<HTMLElement>('.hud-players-rail')!,
+      activityScroll,
+      activityList: activityScroll.querySelector<HTMLOListElement>('.hud-log-list')!,
+      dock: shell.querySelector<HTMLElement>('.hud-bottom-dock')!,
+      toastStack: this.root.querySelector<HTMLElement>('.hud-toast-stack')!,
+    };
+    for (const button of shell.querySelectorAll('#hud-players-close, #hud-activity-close')) {
+      button.addEventListener('click', () => this.closePanel());
+    }
+    activityScroll.addEventListener('keydown', (event) => {
+      // Keep the browser's scrolling behavior without invoking the global roll shortcut.
+      if (event.code === 'Space') event.stopPropagation();
+    });
+    activityScroll.addEventListener('scroll', () => {
+      const height = activityScroll.clientHeight;
+      if (height > 0) {
+        this.activityFollowsLatest =
+          activityScroll.scrollHeight - height - activityScroll.scrollTop <= 1;
+      }
+    });
+    this.activityResizeObserver?.disconnect();
+    if (typeof ResizeObserver !== 'undefined') {
+      this.activityResizeObserver = new ResizeObserver(() => {
+        if (this.activityFollowsLatest && activityScroll.clientHeight > 0) {
+          activityScroll.scrollTop = activityScroll.scrollHeight;
+        }
+      });
+      this.activityResizeObserver.observe(activityScroll);
+    }
+    return this.elements;
+  }
+
+  private updateActivity(
+    logs: readonly LogEntry[],
+    viewport: HTMLElement,
+    list: HTMLOListElement,
+  ): void {
+    const previousCount = list.childElementCount;
+    const previousFirst = list.firstElementChild;
+    const previousLastId = list.lastElementChild?.getAttribute('data-log-id');
+    const firstId = logs[0]?.id;
+    if (
+      logs.length === previousCount &&
+      firstId === previousFirst?.getAttribute('data-log-id') &&
+      logs[logs.length - 1]?.id === previousLastId
+    ) {
+      return;
+    }
+
+    const height = viewport.clientHeight;
+    let scrollTop = viewport.scrollTop;
+    if (height > 0) {
+      this.activityFollowsLatest = viewport.scrollHeight - height - scrollTop <= 1;
+    }
+
+    // Snapshots append at the tail and may expire entries at the head.
+    let next = previousLastId === undefined ? 0 : logs.length;
+    while (next > 0 && logs[next - 1].id !== previousLastId) next--;
+    const expired = previousCount - next;
+    const firstRetained = next > 0 ? list.children.item(expired) : null;
+    if (!previousFirst || !firstRetained || firstRetained.getAttribute('data-log-id') !== firstId) {
+      list.replaceChildren();
+      next = 0;
+      this.activityFollowsLatest = true;
+    } else if (expired > 0) {
+      if (height > 0 && !this.activityFollowsLatest) {
+        scrollTop -=
+          firstRetained.getBoundingClientRect().top - previousFirst.getBoundingClientRect().top;
+      }
+      for (let i = 0; i < expired; i++) list.firstElementChild?.remove();
+    }
+
+    for (; next < logs.length; next++) {
+      const { id, text, tone } = logs[next];
+      const row = document.createElement('li');
+      row.dataset.logId = id;
+      row.className = `log-line tone-${tone}`;
+      row.textContent = text;
+      list.append(row);
+    }
+    if (height > 0) {
+      if (this.activityFollowsLatest) viewport.scrollTop = viewport.scrollHeight;
+      else if (expired > 0) viewport.scrollTop = scrollTop;
+    }
   }
 
   private getTurnBannerText(
@@ -677,16 +768,17 @@ export class HudView {
   }
 
   private updateFullscreenLabel(): void {
-    const button = this.shellEl?.querySelector('#hud-fullscreen');
+    const button = this.elements?.shell.querySelector('#hud-fullscreen');
     if (button) button.textContent = document.fullscreenElement ? 'Exit fullscreen' : 'Fullscreen';
   }
 
   private setPanel(panel: HudPanel): void {
     this.panel = panel;
-    this.shellEl?.classList.toggle('is-menu-open', panel === 'menu');
-    this.shellEl?.classList.toggle('is-players-open', panel === 'players');
-    this.shellEl?.classList.toggle('is-activity-open', panel === 'activity');
-    this.shellEl
+    const shell = this.elements?.shell;
+    shell?.classList.toggle('is-menu-open', panel === 'menu');
+    shell?.classList.toggle('is-players-open', panel === 'players');
+    shell?.classList.toggle('is-activity-open', panel === 'activity');
+    shell
       ?.querySelector('#hud-menu-toggle')
       ?.setAttribute('aria-expanded', String(panel === 'menu'));
   }
@@ -694,13 +786,13 @@ export class HudView {
   private closePanel(): void {
     if (!this.panel) return;
     this.setPanel(null);
-    this.shellEl
+    this.elements?.shell
       ?.querySelector<HTMLButtonElement>('#hud-menu-toggle')
       ?.focus({ preventScroll: true });
   }
 
   private bindEvents(playerId: string): void {
-    const shell = this.shellEl;
+    const shell = this.elements?.shell;
     if (!shell) return;
 
     const onClick = (selector: string, action: () => void): void => {
@@ -719,14 +811,17 @@ export class HudView {
       if (this.panel === 'menu') this.closePanel();
       else this.setPanel('menu');
     });
-    onClick('#hud-menu-dismiss, #hud-players-close, #hud-activity-close', () => this.closePanel());
+    onClick('#hud-menu-dismiss', () => this.closePanel());
     onClick('#hud-players', () => {
       this.setPanel('players');
       shell.querySelector<HTMLButtonElement>('#hud-players-close')?.focus();
     });
     onClick('#hud-activity', () => {
       this.setPanel('activity');
-      shell.querySelector<HTMLButtonElement>('#hud-activity-close')?.focus();
+      this.activityFollowsLatest = true;
+      const viewport = this.elements?.activityScroll;
+      if (viewport) viewport.scrollTop = viewport.scrollHeight;
+      shell.querySelector<HTMLButtonElement>('#hud-activity-close')?.focus({ preventScroll: true });
     });
     onPanelAction('#hud-copy-room, #hud-mobile-invite', () => this.callbacks.onCopyRoomCode());
     onPanelAction('#hud-camera, #hud-mobile-camera', () => this.callbacks.onCycleCamera());

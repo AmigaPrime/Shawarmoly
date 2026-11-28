@@ -1022,6 +1022,15 @@ describe('httpApi active room admission', () => {
       ...before.state,
       players: [...before.state.players, ...newcomers],
       turnOrder: [...before.state.turnOrder, firstSeat.playerId, secondSeat.playerId],
+      logs: [
+        ...before.state.logs,
+        ...newcomers.map(({ name }) =>
+          expect.objectContaining({
+            tone: 'money',
+            text: `${name} received ₪2350 from the bank as a late-join allowance.`,
+          }),
+        ),
+      ],
       auction: {
         ...before.state.auction!,
         passedPlayerIds: [

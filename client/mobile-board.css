@@ -1,7 +1,6 @@
 /* Mobile play uses floating controls over the same edge-to-edge canvas as desktop. */
 .hud-mobile-control,
 .hud-menu-scrim,
-.hud-activity-head,
 .board-tools {
   display: none;
 }
@@ -211,9 +210,14 @@
     display: contents;
   }
 
-  .is-players-open .hud-roster-panel,
-  .is-activity-open .hud-log-feed {
+  .is-players-open .hud-roster-panel {
     display: grid;
+    gap: 5px;
+    z-index: 5;
+  }
+
+  .is-activity-open .hud-log-feed {
+    display: flex;
     gap: 5px;
     z-index: 5;
   }
@@ -286,15 +290,18 @@
   }
 
   .hud-log-feed {
+    /* Leave room for the dock and board tools stacked below the panel. */
+    --hud-activity-clearance: 106px;
+    max-height: calc(
+      100dvh -
+      var(--hud-panel-top) -
+      var(--table-bottom) -
+      var(--hud-activity-clearance)
+    );
     background: var(--espresso);
   }
 
   .hud-log-feed .log-line {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    overflow: hidden;
-    overflow-wrap: anywhere;
     font-size: 0.74rem;
   }
 
@@ -462,6 +469,10 @@
   .hud-roster-panel,
   .hud-log-feed {
     width: min(462px, calc(100vw - var(--table-left) - var(--table-right)));
+  }
+
+  .hud-log-feed {
+    --hud-activity-clearance: 56px;
   }
 
   .is-menu-open .hud-menu-panel {

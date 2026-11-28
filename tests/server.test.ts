@@ -368,6 +368,13 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
       ...before,
       players: [...before.players, newcomer],
       turnOrder: [...before.turnOrder, newcomer.id],
+      logs: [
+        ...before.logs,
+        expect.objectContaining({
+          tone: 'money',
+          text: 'Late received ₪2350 from the bank as a late-join allowance.',
+        }),
+      ],
       auction: {
         ...before.auction!,
         passedPlayerIds: [...before.auction!.passedPlayerIds, newcomer.id],
