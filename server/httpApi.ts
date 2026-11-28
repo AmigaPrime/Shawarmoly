@@ -22,6 +22,7 @@ import {
   endTurn,
   getCurrentPlayer,
   mortgageProperty,
+  normalizeRoundLimit,
   passAuction,
   payBail,
   placeBid,
@@ -235,6 +236,10 @@ function applyLobbyOrEngineAction(
         return { state, events: [], error: 'Only the host can update settings' };
       }
       const incoming = msg.settings ?? {};
+      state.settings.roundLimit = normalizeRoundLimit(
+        incoming.roundLimit,
+        state.settings.roundLimit,
+      );
       if (typeof incoming.startingCash === 'number' && Number.isFinite(incoming.startingCash)) {
         const clamped = Math.max(500, Math.min(10000, Math.round(incoming.startingCash)));
         state.settings.startingCash = clamped;

@@ -28,6 +28,7 @@ import {
   endTurn,
   getCurrentPlayer,
   mortgageProperty,
+  normalizeRoundLimit,
   passAuction,
   payBail,
   placeBid,
@@ -446,6 +447,10 @@ export class RoomManager {
         if (typeof msg.settings.roguelikeMode === 'boolean') {
           room.state.settings.roguelikeMode = msg.settings.roguelikeMode;
         }
+        room.state.settings.roundLimit = normalizeRoundLimit(
+          msg.settings.roundLimit,
+          room.state.settings.roundLimit,
+        );
         this.broadcastState(room);
         return;
       }

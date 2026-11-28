@@ -19,6 +19,7 @@ import {
   AUCTION_EXTEND_MS,
   BOARD_SIZE,
   BOON_REROLLS_PER_OFFER,
+  DEFAULT_GAME_ROUNDS,
   DEFAULT_STARTING_CASH,
   FREE_PARKING_POT_CAP,
   HAFLA_VALUES,
@@ -31,11 +32,13 @@ import {
   MAX_PASSIVE_INCOME,
   MAX_PLAYERS,
   MAX_REROLL_TOKENS,
+  MIN_GAME_ROUNDS,
   MIN_PLAYERS,
   PASS_GO_BONUS,
   PIECE_CATALOG,
   STARTING_REROLL_TOKENS,
 } from '../shared/constants.js';
+import { DOUBLES_WHEEL_OPTIONS } from '../shared/doublesWheel.js';
 import {
   balanceRent,
   getEffectivePrice,
@@ -46,6 +49,7 @@ import {
 import type {
   ClientMessage,
   ColorGroup,
+  DoublesWheelResult,
   GameCard,
   GameEvent,
   GameSettings,
@@ -90,6 +94,12 @@ function findPlayer(state: GameState, playerId: string): PlayerState | undefined
   return state.players.find((p) => p.id === playerId);
 }
 
+export function normalizeRoundLimit(value: unknown, fallback = DEFAULT_GAME_ROUNDS): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(MIN_GAME_ROUNDS, Math.min(MAX_GAME_ROUNDS, Math.floor(value)))
+    : fallback;
+}
+
 export function createInitialGameState(
   roomCode: string,
   hostId: string,
@@ -113,6 +123,7 @@ export function createInitialGameState(
     hostId,
     settings: {
       startingCash: settings?.startingCash ?? DEFAULT_STARTING_CASH,
+      roundLimit: normalizeRoundLimit(settings?.roundLimit),
       freeParkingPot: settings?.freeParkingPot ?? true,
       doubleGoBonus: settings?.doubleGoBonus ?? false,
       roguelikeMode: settings?.roguelikeMode ?? true,
@@ -511,7 +522,7 @@ function advanceToNextPlayer(state: GameState, events: GameEvent[], rng?: () => 
   }
   const roundComplete = nextIdx <= state.currentTurnIndex;
   if (roundComplete) {
-    if (state.roundNumber >= MAX_GAME_ROUNDS) {
+    if (state.roundNumber >= state.settings.roundLimit) {
       finishMatch(state, 'roundLimit', events);
       return;
     }
@@ -1451,6 +1462,28 @@ function completeForwardRoll(
   );
 }
 
+function spinDoublesWheel(
+  state: GameState,
+  player: PlayerState,
+  rng: () => number,
+): DoublesWheelResult {
+  const index = Math.floor(rng() * DOUBLES_WHEEL_OPTIONS.length);
+  const option = DOUBLES_WHEEL_OPTIONS[index]!;
+  const cashAfter = Math.max(0, player.cash + option.amount);
+  const amount = cashAfter - player.cash;
+  player.cash = cashAfter;
+
+  const source = `Doubles Wheel: ${option.label}`;
+  const message =
+    amount > 0
+      ? `${player.name} received ₪${amount} from the bank (${source}).`
+      : amount < 0
+        ? `${player.name} paid ₪${-amount} to the bank (${source}).`
+        : `${player.name} spun ${option.label} on the Doubles Wheel. No cash changed hands.`;
+  pushLog(state, message, amount === 0 ? 'info' : 'money');
+  return { index, amount };
+}
+
 export function rollDice(
   state: GameState,
   playerId: string,
@@ -1480,12 +1513,21 @@ export function rollDice(
   const total = die1 + die2;
   const isDoubles = die1 === die2;
 
+  pushLog(
+    next,
+    `${player.name} rolled ${die1} + ${die2} = ${total}${isDoubles ? ' (DOUBLES!)' : ''}`,
+    'info',
+  );
+  const wheel = isDoubles ? spinDoublesWheel(next, player, rng ?? Math.random) : undefined;
+
   next.lastDice = {
+    playerId,
     die1,
     die2,
     total,
     isDoubles,
     rolledAt: now,
+    wheel,
   };
 
   events.push({
@@ -1493,6 +1535,7 @@ export function rollDice(
     playerId,
     dice: [die1, die2],
     amount: total,
+    wheel,
   });
 
   if (player.inJail) {
@@ -1604,11 +1647,6 @@ export function rollDice(
     player.doublesCount = 0;
   }
 
-  pushLog(
-    next,
-    `${player.name} rolled ${die1} + ${die2} = ${total}${isDoubles ? ' (DOUBLES!)' : ''}`,
-    'info',
-  );
   completeForwardRoll(next, player, total, lapsBefore, events, forcedCard, rng);
   return { state: next, events };
 }

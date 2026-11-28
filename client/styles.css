@@ -562,6 +562,24 @@ body {
   margin-bottom: 14px;
 }
 
+.settings-match-length {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.cartoon-input.round-limit-select {
+  width: auto;
+  padding: 4px 8px;
+  font-size: 0.85rem;
+}
+
+.round-limit-select:disabled {
+  opacity: 1;
+  color: var(--espresso);
+}
+
 .pill-group {
   display: flex;
   flex-wrap: wrap;

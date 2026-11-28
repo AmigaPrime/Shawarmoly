@@ -203,6 +203,7 @@ export interface TradeOffer {
 
 export interface GameSettings {
   startingCash: number;
+  roundLimit: number;
   freeParkingPot: boolean;
   doubleGoBonus: boolean;
   roguelikeMode: boolean;
@@ -221,12 +222,19 @@ export interface ActiveCardDisplay {
   drawnAt: number;
 }
 
+export interface DoublesWheelResult {
+  index: number;
+  amount: number;
+}
+
 export interface DiceResult {
+  playerId: string;
   die1: number;
   die2: number;
   total: number;
   isDoubles: boolean;
   rolledAt: number;
+  wheel?: DoublesWheelResult;
 }
 
 export interface DebtState {
@@ -299,6 +307,7 @@ export interface GameEvent {
   steps?: number;
   amount?: number;
   dice?: [number, number];
+  wheel?: DoublesWheelResult;
   message?: string;
 }
 

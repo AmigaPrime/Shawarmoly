@@ -5,11 +5,11 @@ import {
   COLOR_GROUP_HEX,
   COLOR_GROUP_NAMES,
   CURRENCY_SYMBOL,
+  DEFAULT_GAME_ROUNDS,
   FREE_PARKING_POT_CAP,
   HEAT_RENT_STEP,
   JAIL_BAIL,
   MATCH_DURATION_MS,
-  MAX_GAME_ROUNDS,
   PIECE_CATALOG,
 } from '../../shared/constants';
 import {
@@ -36,7 +36,6 @@ const HEAT_PERCENT_FORMAT = new Intl.NumberFormat(undefined, {
 
 const FINISH_SUMMARIES = {
   lastChef: 'The last chef standing wins immediately.',
-  roundLimit: `${MAX_GAME_ROUNDS} rounds complete. Highest net worth wins.`,
   deadline: `The ${MATCH_DURATION_MS / 60_000}-minute match timer expired. Highest net worth wins.`,
 };
 
@@ -146,7 +145,7 @@ export class ModalManager {
     this.playerId = playerId;
 
     if (state.status === 'lobby') {
-      this.closeAll();
+      this.render();
       return;
     }
 
@@ -245,6 +244,11 @@ export class ModalManager {
     const playerId = this.playerId;
 
     if (!state || !playerId || state.status === 'lobby') {
+      if (this.manualModal.kind === 'help') {
+        this.root.classList.remove('is-hidden');
+        this.renderHelpModal();
+        return;
+      }
       this.closeAll();
       return;
     }
@@ -1724,6 +1728,13 @@ export class ModalManager {
       winners.length === 1
         ? `${winners[0]} conquers Israel's Shawarma Empire!`
         : `${winners.join(' &amp; ')} share the Shawarmoly title!`;
+    const roundLimit = state.settings.roundLimit;
+    const finishSummary =
+      state.finishReason === 'roundLimit'
+        ? `${roundLimit} ${roundLimit === 1 ? 'round' : 'rounds'} complete. Highest net worth wins.`
+        : state.finishReason
+          ? FINISH_SUMMARIES[state.finishReason]
+          : null;
 
     this.setModalContent(
       'victory',
@@ -1734,7 +1745,7 @@ export class ModalManager {
             ${winners.length ? title : 'GAME COMPLETE!'}
           </h2>
           ${winners.length ? `<p style="margin:0 0 8px;font-weight:900;font-size:1.08rem;color:var(--saffron-dark);">${winnerSummary}</p>` : ''}
-          ${state.finishReason ? `<p style="margin:0;font-weight:800;">${FINISH_SUMMARIES[state.finishReason]}</p>` : ''}
+          ${finishSummary ? `<p style="margin:0;font-weight:800;">${finishSummary}</p>` : ''}
           <div class="victory-board">${rows.join('')}</div>
 
           <button type="button" class="btn btn-primary btn-lg" id="btn-victory-lobby" style="width: 100%;">
@@ -1754,7 +1765,16 @@ export class ModalManager {
   // =========================================================================
 
   private renderHelpModal(): void {
-    if (this.modalKey === 'help') return;
+    const roundLimit = this.state?.settings.roundLimit ?? DEFAULT_GAME_ROUNDS;
+    const roundLabel = `${roundLimit} ${roundLimit === 1 ? 'round' : 'rounds'}`;
+    const roundRule = this.state
+      ? roundLabel
+      : `the host’s chosen round limit (${roundLabel} by default)`;
+    if (this.modalKey === 'help') {
+      const limit = this.modalCard?.querySelector('#help-round-limit');
+      if (limit && limit.textContent !== roundRule) limit.textContent = roundRule;
+      return;
+    }
     this.setModalContent(
       'help',
       'modal-card',
@@ -1763,7 +1783,7 @@ export class ModalManager {
           <h2 style="font-family:var(--font-display);margin:0 0 10px;">📖 Shawarmoly: Israel 90s Chef Guide</h2>
           <div style="display:flex;flex-direction:column;gap:9px;font-size:0.9rem;font-weight:700;line-height:1.4;">
             <div>🥙 <strong>Goal:</strong> Buy iconic Israeli Shawarma spots, build Pita Bastas (1–4) and Shipudiya Palaces (5), and collect ${CURRENCY_SYMBOL}200 passing Tahana Merkazit (GO).</div>
-            <div>🏆 <strong>Winning:</strong> The last chef standing wins immediately. Otherwise, the match ends after ${MAX_GAME_ROUNDS} rounds or ${MATCH_DURATION_MS / 60_000} minutes, whichever comes first. Highest net worth wins: cash + property values + half the cost of upgrades − mortgage principal − unpaid debt. Exact ties share victory.</div>
+            <div>🏆 <strong>Winning:</strong> The last chef standing wins immediately. Otherwise, the match ends after <span id="help-round-limit">${roundRule}</span> or ${MATCH_DURATION_MS / 60_000} minutes, whichever comes first. Highest net worth wins: cash + property values + half the cost of upgrades − mortgage principal − unpaid debt. Exact ties share victory.</div>
             <div>🥭 <strong>Amba Rush &amp; Savta's Secret:</strong> Land on special spaces for 90s Israel nostalgia twists, windfalls, or surprise kitchen fees.</div>
             <div>🔨 <strong>Auctions:</strong> Decline to buy any unowned tile and it goes straight to a live multiplayer auction!</div>
             <div>🎲 <strong>Doubles &amp; Misrad HaBriut:</strong> Roll doubles for a bonus roll—but 3 doubles in a row sends you straight to Misrad HaBriut (Audit)!</div>

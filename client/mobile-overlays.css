@@ -152,6 +152,11 @@
     font-size: 1.25rem;
   }
 
+  .lobby-shell .cartoon-input.round-limit-select {
+    min-height: 32px;
+    padding: 4px 7px;
+  }
+
   .lobby-shell .settings-row {
     gap: 5px;
     margin-bottom: 8px;

@@ -450,9 +450,9 @@ export const CHANCE_CARDS: readonly GameCard[] = [
   {
     id: 'chance-cauliflower-poem',
     deck: 'chance',
-    title: "Eyal Shani's Cauliflower Poetry",
+    title: 'Oceanus Calls for Lunch',
     description:
-      'Chef Eyal weeps over your roasted pita crust and calls it "a soul crying in tahini." Collect ₪60!',
+      "Eyal Shani's Jerusalem seafood crew takes a break from cooking fish and orders laffas. Collect ₪60.",
     effect: { kind: 'money', amount: 60 },
   },
   {
@@ -494,6 +494,37 @@ export const CHANCE_CARDS: readonly GameCard[] = [
       'You lose a heated Matkot rally and buy everyone cold Goldstars and chips. Pay ₪10 to each rival.',
     effect: { kind: 'payEachPlayer', amount: 10 },
   },
+  {
+    id: 'chance-channel-2-launch',
+    deck: 'chance',
+    title: 'Channel 2 Goes Commercial',
+    description: "A TV crew orders lunch for Channel 2's 1993 commercial launch. Collect ₪35.",
+    effect: { kind: 'money', amount: 35 },
+  },
+  {
+    id: 'chance-new-central-station',
+    deck: 'chance',
+    title: 'Lost in the New Central Bus Station',
+    description:
+      "It's 1993 and Tel Aviv's new terminal has seven floors. You miss your bus; pay ₪35 for a taxi.",
+    effect: { kind: 'money', amount: -35 },
+  },
+  {
+    id: 'chance-teapacks-laffa',
+    deck: 'chance',
+    title: 'Teapacks: Life in a Laffa',
+    description:
+      'Teapacks just released "HaChayim Shelcha BeLafa" in 1995. Pay ₪25 for a copy to play at the stand.',
+    effect: { kind: 'money', amount: -25 },
+  },
+  {
+    id: 'chance-icq',
+    deck: 'chance',
+    title: 'Uh-Oh! An ICQ Message',
+    description:
+      "Mirabilis's new messenger pings: your regulars want a big lunch order. Collect ₪25.",
+    effect: { kind: 'money', amount: 25 },
+  },
 ] as const;
 
 export const COMMUNITY_CARDS: readonly GameCard[] = [
@@ -515,9 +546,9 @@ export const COMMUNITY_CARDS: readonly GameCard[] = [
   {
     id: 'community-assaf-granit',
     deck: 'community',
-    title: 'Assaf Granit Kitchen Shoutout',
+    title: 'Marzipan Rugelach at the Shuk',
     description:
-      'Assaf bangs a frying pan at Machne Yehuda in honor of your shawarma cut. Collect ₪45!',
+      'The Friday crowd at Mahane Yehuda buys out your laffa and Marzipan rugelach special. Collect ₪45.',
     effect: { kind: 'money', amount: 45 },
   },
   {
@@ -538,8 +569,9 @@ export const COMMUNITY_CARDS: readonly GameCard[] = [
   {
     id: 'community-ruti-broudo',
     deck: 'community',
-    title: 'Ruti Broudo Hospitality Award',
-    description: 'Ruti praises your dining room warmth and crisp fries. Collect ₪55!',
+    title: 'Coffee Bar on Yad Harutzim',
+    description:
+      "Ruti Broudo's new Coffee Bar is packed, so the lunch crowd spills over to your stand. Collect ₪55.",
     effect: { kind: 'money', amount: 55 },
   },
   {
@@ -603,6 +635,38 @@ export const COMMUNITY_CARDS: readonly GameCard[] = [
     title: 'Express Sherut to Ben Yehuda',
     description: 'Wave down Sherut Taxi #4 on Allenby. Collect ₪200 if you pass GO.',
     effect: { kind: 'moveTo', tileIndex: 5, passGo: true },
+  },
+  {
+    id: 'community-hachartzufim',
+    deck: 'community',
+    title: 'HaChartzufim Take a Lunch Break',
+    description:
+      "The puppeteers behind Channel 2's political satire order a tray of laffas. Collect ₪30.",
+    effect: { kind: 'money', amount: 30 },
+  },
+  {
+    id: 'community-walla-directory',
+    deck: 'community',
+    title: "You're Listed on Walla!",
+    description:
+      "A link in Walla's 1995 web directory brings lunch orders to your stand. Collect ₪25.",
+    effect: { kind: 'money', amount: 25 },
+  },
+  {
+    id: 'community-ayalon-mcdonalds',
+    deck: 'community',
+    title: 'Golden Arches at Ayalon Mall',
+    description:
+      "It's 1993 and the crew wants to try Israel's first McDonald's. Pay ₪30 for burgers and fries.",
+    effect: { kind: 'money', amount: -30 },
+  },
+  {
+    id: 'community-saint-clara',
+    deck: 'community',
+    title: 'Saint Clara at the Cinema',
+    description:
+      'Take a night off from the grill to see the new Israeli film "Saint Clara" (1996). Pay ₪25.',
+    effect: { kind: 'money', amount: -25 },
   },
 ] as const;
 

@@ -7,6 +7,7 @@ import {
   createToonMaterial,
   createWoodTableTexture,
 } from './materials';
+import { ShukCountertop } from './shukCountertop';
 import { SpitCarverCrew } from './spitCarvers';
 
 export const CORNER_SIZE = 2.4;
@@ -16,6 +17,7 @@ export const BOARD_OUTER_SPAN = CORNER_SIZE * 2 + 9 * EDGE_WIDTH; // 18.75
 export const HALF_BOARD = BOARD_OUTER_SPAN / 2; // 9.375
 export const TILE_HEIGHT = 0.34;
 export const TILE_TOP_Y = TILE_HEIGHT;
+const TABLE_TOP_Y = -0.23;
 const PLAZA_TOP_Y = 0.05;
 
 export interface TileWorldTransform {
@@ -94,6 +96,7 @@ export class ShawarmolyBoard {
   private readonly tileHighlightSelected: THREE.Group;
   private readonly centerSpitGroup = new THREE.Group();
   private readonly carverCrew = new SpitCarverCrew();
+  private readonly shukCountertop: ShukCountertop;
   private readonly grillHeaterMaterials: THREE.MeshToonMaterial[] = [];
   private readonly steamPuffs: SteamPuff[] = [];
   private readonly saucePotGroup = new THREE.Group();
@@ -114,7 +117,8 @@ export class ShawarmolyBoard {
 
   constructor() {
     this.buildTableAndBoardBase();
-    this.buildKitchenRimProps();
+    this.shukCountertop = new ShukCountertop(TABLE_TOP_Y);
+    this.group.add(this.shukCountertop.group);
     this.buildTiles();
     this.buildCenterPlaza();
     this.sauceLiquidMesh = this.buildGarlicSaucePot();
@@ -154,7 +158,7 @@ export class ShawarmolyBoard {
     // Butcher-block countertop beneath the board
     const tableGeo = this.trackGeo(new THREE.BoxGeometry(28.5, 0.9, 28.5));
     const tableMesh = new THREE.Mesh(tableGeo, woodMat);
-    tableMesh.position.set(0, -0.68, 0);
+    tableMesh.position.set(0, TABLE_TOP_Y - 0.45, 0);
     tableMesh.receiveShadow = true;
     this.group.add(tableMesh);
 
@@ -186,248 +190,6 @@ export class ShawarmolyBoard {
     goldTrim.position.set(0, -0.1, 0);
     goldTrim.receiveShadow = true;
     this.group.add(goldTrim);
-  }
-
-  private buildKitchenRimProps(): void {
-    const woodMat = this.trackMat(createToonMaterial(0xd99b5e));
-    const darkWoodMat = this.trackMat(createToonMaterial(0x7c4a24));
-    const redMat = this.trackMat(createToonMaterial(0xef4444));
-    const greenMat = this.trackMat(createToonMaterial(0x22c55e));
-    const creamMat = this.trackMat(createToonMaterial(0xfff5e0));
-    const terracottaMat = this.trackMat(createToonMaterial(0xc25934));
-    const pitaMat = this.trackMat(createToonMaterial(0xf3c677));
-
-    // 1. Oversized wooden rolling pin (front-right countertop)
-    const rollingPin = new THREE.Group();
-    const body = new THREE.Mesh(
-      this.trackGeo(new THREE.CylinderGeometry(0.42, 0.42, 3.0, 16)),
-      woodMat,
-    );
-    body.rotation.z = Math.PI / 2;
-    body.castShadow = true;
-    rollingPin.add(body);
-    for (const side of [-1, 1]) {
-      const handle = new THREE.Mesh(
-        this.trackGeo(new THREE.CylinderGeometry(0.16, 0.2, 0.7, 12)),
-        darkWoodMat,
-      );
-      handle.rotation.z = Math.PI / 2;
-      handle.position.x = side * 1.85;
-      handle.castShadow = true;
-      rollingPin.add(handle);
-    }
-    rollingPin.position.set(4.5, 0.18, 11.4);
-    rollingPin.rotation.y = -0.22;
-    this.group.add(rollingPin);
-
-    // 2. Ceramic garlic jar (back-left countertop)
-    const garlicJar = new THREE.Group();
-    const jarBody = new THREE.Mesh(
-      this.trackGeo(new THREE.CylinderGeometry(0.7, 0.62, 1.35, 16)),
-      creamMat,
-    );
-    jarBody.position.y = 0.68;
-    jarBody.castShadow = true;
-    garlicJar.add(jarBody);
-    const jarRim = new THREE.Mesh(
-      this.trackGeo(new THREE.TorusGeometry(0.64, 0.1, 10, 20)),
-      terracottaMat,
-    );
-    jarRim.rotation.x = Math.PI / 2;
-    jarRim.position.y = 1.32;
-    garlicJar.add(jarRim);
-    const cork = new THREE.Mesh(
-      this.trackGeo(new THREE.CylinderGeometry(0.48, 0.42, 0.35, 14)),
-      woodMat,
-    );
-    cork.position.y = 1.52;
-    cork.castShadow = true;
-    garlicJar.add(cork);
-    garlicJar.position.set(-11.3, -0.225, -4.8);
-    this.group.add(garlicJar);
-
-    // 3. Stacked pita plates (back-right countertop)
-    const plateStack = new THREE.Group();
-    for (let i = 0; i < 3; i++) {
-      const plate = new THREE.Mesh(
-        this.trackGeo(new THREE.CylinderGeometry(0.95, 0.72, 0.14, 18)),
-        creamMat,
-      );
-      plate.position.y = 0.08 + i * 0.18;
-      plate.castShadow = true;
-      plateStack.add(plate);
-    }
-    for (let p = 0; p < 2; p++) {
-      const pita = new THREE.Mesh(
-        this.trackGeo(new THREE.CylinderGeometry(0.72, 0.75, 0.14, 16)),
-        pitaMat,
-      );
-      pita.position.set(p * 0.08 - 0.04, 0.62 + p * 0.15, p * 0.05);
-      pita.castShadow = true;
-      plateStack.add(pita);
-    }
-    plateStack.position.set(11.3, -0.225, -3.5);
-    this.group.add(plateStack);
-
-    // 4. Chili pepper cluster on mini cutting board (front-left)
-    const chiliBoard = new THREE.Group();
-    const miniBoard = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(2.1, 0.18, 1.4)),
-      darkWoodMat,
-    );
-    miniBoard.position.y = 0.09;
-    miniBoard.castShadow = true;
-    chiliBoard.add(miniBoard);
-    for (let c = 0; c < 3; c++) {
-      const chili = new THREE.Mesh(this.trackGeo(new THREE.ConeGeometry(0.16, 0.85, 10)), redMat);
-      chili.rotation.z = Math.PI / 2 + (c - 1) * 0.35;
-      chili.rotation.y = (c - 1) * 0.4;
-      chili.position.set((c - 1) * 0.4, 0.28, c % 2 === 0 ? 0.15 : -0.15);
-      chili.castShadow = true;
-      chiliBoard.add(chili);
-    }
-    chiliBoard.position.set(-11.2, -0.225, 3.8);
-    chiliBoard.rotation.y = 0.3;
-    this.group.add(chiliBoard);
-
-    // 5. Potted mint herb (back-center countertop)
-    const mintPot = new THREE.Group();
-    const pot = new THREE.Mesh(
-      this.trackGeo(new THREE.CylinderGeometry(0.72, 0.52, 0.95, 16)),
-      terracottaMat,
-    );
-    pot.position.y = 0.48;
-    pot.castShadow = true;
-    mintPot.add(pot);
-    const soil = new THREE.Mesh(
-      this.trackGeo(new THREE.CylinderGeometry(0.65, 0.65, 0.1, 14)),
-      darkWoodMat,
-    );
-    soil.position.y = 0.92;
-    mintPot.add(soil);
-    const leafOffsets: Array<[number, number, number, number]> = [
-      [0, 1.25, 0, 0.45],
-      [-0.35, 1.12, 0.22, 0.32],
-      [0.34, 1.15, 0.2, 0.34],
-      [0.12, 1.18, -0.35, 0.32],
-      [-0.25, 1.14, -0.26, 0.28],
-    ];
-    for (const [lx, ly, lz, lr] of leafOffsets) {
-      const leaf = new THREE.Mesh(this.trackGeo(new THREE.SphereGeometry(lr, 12, 10)), greenMat);
-      leaf.position.set(lx, ly, lz);
-      leaf.castShadow = true;
-      mintPot.add(leaf);
-    }
-    mintPot.position.set(0.2, -0.225, -11.4);
-    this.group.add(mintPot);
-
-    // 6. Wooden spatula (front-left-center)
-    const spatula = new THREE.Group();
-    const spatHandle = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(1.9, 0.1, 0.22)),
-      woodMat,
-    );
-    spatHandle.castShadow = true;
-    spatula.add(spatHandle);
-    const spatHead = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(0.85, 0.08, 0.68)),
-      woodMat,
-    );
-    spatHead.position.x = 1.25;
-    spatHead.castShadow = true;
-    spatula.add(spatHead);
-    spatula.position.set(-4.8, -0.15, 11.4);
-    spatula.rotation.y = 0.35;
-    this.group.add(spatula);
-
-    // 7. 90s Israeli Bamba Snack Pouch + spilled peanut puffs (front-center-right)
-    const bambaYellowMat = this.trackMat(createToonMaterial(0xfbbf24));
-    const bambaBlueMat = this.trackMat(createToonMaterial(0x2563eb));
-    const bambaPuffMat = this.trackMat(createToonMaterial(0xfde68a));
-
-    const bambaGroup = new THREE.Group();
-    const pouchBody = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(1.35, 0.42, 1.8)),
-      bambaYellowMat,
-    );
-    pouchBody.position.y = 0.21;
-    pouchBody.castShadow = true;
-    bambaGroup.add(pouchBody);
-
-    const pouchRedStripe = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(1.39, 0.07, 0.48)),
-      redMat,
-    );
-    pouchRedStripe.position.set(0, 0.435, -0.42);
-    bambaGroup.add(pouchRedStripe);
-
-    const pouchBlueStripe = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(1.39, 0.07, 0.34)),
-      bambaBlueMat,
-    );
-    pouchBlueStripe.position.set(0, 0.435, 0.48);
-    bambaGroup.add(pouchBlueStripe);
-
-    for (const endZ of [-0.94, 0.94]) {
-      const crimpEnd = new THREE.Mesh(
-        this.trackGeo(new THREE.BoxGeometry(1.38, 0.06, 0.14)),
-        bambaYellowMat,
-      );
-      crimpEnd.position.set(0, 0.21, endZ);
-      crimpEnd.castShadow = true;
-      bambaGroup.add(crimpEnd);
-    }
-
-    for (let b = 0; b < 4; b++) {
-      const puff = new THREE.Mesh(
-        this.trackGeo(new THREE.CapsuleGeometry(0.09, 0.16, 4, 8)),
-        bambaPuffMat,
-      );
-      puff.rotation.set(Math.PI / 2, b * 0.8, 0.3);
-      puff.position.set(0.92 + (b % 2) * 0.26, 0.09, -0.45 + b * 0.34);
-      puff.castShadow = true;
-      bambaGroup.add(puff);
-    }
-    bambaGroup.position.set(-0.6, -0.225, 11.45);
-    bambaGroup.rotation.y = -0.24;
-    this.group.add(bambaGroup);
-
-    // 8. Tel Aviv Beach Matkot Paddle + Rubber Ball (right countertop)
-    const matkotGroup = new THREE.Group();
-    const paddleFace = new THREE.Mesh(
-      this.trackGeo(new THREE.CylinderGeometry(0.75, 0.75, 0.1, 20)),
-      woodMat,
-    );
-    paddleFace.position.y = 0.05;
-    paddleFace.castShadow = true;
-    matkotGroup.add(paddleFace);
-
-    const paddleRing = new THREE.Mesh(
-      this.trackGeo(new THREE.CylinderGeometry(0.42, 0.42, 0.04, 16)),
-      bambaBlueMat,
-    );
-    paddleRing.position.y = 0.115;
-    matkotGroup.add(paddleRing);
-
-    const paddleHandle = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(0.24, 0.1, 0.95)),
-      darkWoodMat,
-    );
-    paddleHandle.position.set(0, 0.05, 1.05);
-    paddleHandle.castShadow = true;
-    matkotGroup.add(paddleHandle);
-
-    const matkotBall = new THREE.Mesh(
-      this.trackGeo(new THREE.SphereGeometry(0.24, 14, 12)),
-      redMat,
-    );
-    matkotBall.position.set(0.78, 0.24, 0.55);
-    matkotBall.castShadow = true;
-    matkotGroup.add(matkotBall);
-
-    matkotGroup.position.set(11.35, -0.225, 4.2);
-    matkotGroup.rotation.y = -0.52;
-    this.group.add(matkotGroup);
   }
 
   private buildTiles(): void {
@@ -1183,6 +945,7 @@ export class ShawarmolyBoard {
   }
 
   public dispose(): void {
+    this.shukCountertop.dispose();
     for (const geo of this.geometriesToDispose) geo.dispose();
     for (const mat of this.materialsToDispose) mat.dispose();
     for (const tex of this.texturesToDispose) tex.dispose();

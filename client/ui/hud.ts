@@ -5,7 +5,6 @@ import {
   CURRENCY_SYMBOL,
   HEAT_RENT_STEP,
   JAIL_BAIL,
-  MAX_GAME_ROUNDS,
   PIECE_CATALOG,
 } from '../../shared/constants';
 import { getEffectivePrice } from '../../shared/economy';
@@ -181,7 +180,7 @@ export class HudView {
           }
         </button>`
       : '';
-    const roundProgress = `${state.roundNumber}/${MAX_GAME_ROUNDS}`;
+    const roundProgress = `${state.roundNumber}/${state.settings.roundLimit}`;
     const mobileMenuInfo = [
       state.settings.freeParkingPot
         ? `Amba pot ${CURRENCY_SYMBOL}${state.freeParkingPot.toLocaleString()}`

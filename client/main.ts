@@ -10,6 +10,7 @@ import { SoundEngine } from './audio';
 import { MizrahiRadio } from './music';
 import { GameNetwork } from './network';
 import { COMPACT_VIEWPORT, type CameraPreset, ShawarmolyScene } from './three/sceneManager';
+import { DoublesWheelView } from './ui/doublesWheel';
 import { FullscreenPrompt } from './ui/fullscreen';
 import { type AnimationHudStatus, HudView } from './ui/hud';
 import { LobbyView } from './ui/lobby';
@@ -77,9 +78,14 @@ function bootstrap(): void {
   let activeRollerName = 'Chef';
   let deferredEvents: GameEvent[] = [];
   let safetyReleaseTimer: number | null = null;
+  let wheelPresenting = false;
 
   const sound = new SoundEngine();
   const radio = new MizrahiRadio(radioRoot);
+  const doublesWheel = new DoublesWheelView(() => {
+    wheelPresenting = false;
+    if (animPhase === 'idle') modals.setAnimationHold(false);
+  });
 
   const clearSafetyTimer = (): void => {
     if (safetyReleaseTimer !== null) {
@@ -106,7 +112,13 @@ function bootstrap(): void {
         modals.openTileInspector(tileIndex);
       }
     },
-    onDiceSettled: ([d1, d2]) => {
+    onDiceSettled: ({ dice: [d1, d2], playerId: rollerId, wheel }) => {
+      if (wheel && gameState && gameState.status !== 'lobby') {
+        const name = gameState.players.find((p) => p.id === rollerId)?.name ?? activeRollerName;
+        wheelPresenting = true;
+        if (animPhase === 'idle') modals.setAnimationHold(true);
+        doublesWheel.show(name, wheel);
+      }
       if (animPhase === 'idle') return;
       animPhase = 'moving';
       diceRevealed = true;
@@ -170,6 +182,8 @@ function bootstrap(): void {
 
   const resetTurnAnimation = (): void => {
     clearSafetyTimer();
+    wheelPresenting = false;
+    doublesWheel.hide();
     deferredEvents = [];
     animPhase = 'idle';
     diceRevealed = false;
@@ -188,7 +202,7 @@ function bootstrap(): void {
     if (gameState && flushed.length > 0 && gameState.status !== 'lobby') {
       handleEvents(gameState, flushed);
     }
-    modals.setAnimationHold(false);
+    modals.setAnimationHold(wheelPresenting);
     renderAll();
   };
 
@@ -713,6 +727,7 @@ function bootstrap(): void {
   });
 
   window.addEventListener('beforeunload', () => {
+    doublesWheel.hide();
     radio.dispose();
     scene.dispose();
   });

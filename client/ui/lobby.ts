@@ -1,7 +1,10 @@
 import {
   CURRENCY_SYMBOL,
+  DEFAULT_GAME_ROUNDS,
   DEFAULT_STARTING_CASH,
+  MAX_GAME_ROUNDS,
   MAX_PLAYERS,
+  MIN_GAME_ROUNDS,
   MIN_PLAYERS,
   PIECE_CATALOG,
 } from '../../shared/constants';
@@ -31,6 +34,23 @@ const DEFAULT_CHEF_NAMES = [
 ];
 
 const STORAGE_NAME_KEY = 'shawarmoly_chef_name';
+
+function roundLimitField(id: string, selected: number, disabled = false): string {
+  const options = [];
+  for (let rounds = MIN_GAME_ROUNDS; rounds <= MAX_GAME_ROUNDS; rounds++) {
+    options.push(
+      `<option value="${rounds}"${rounds === selected ? ' selected' : ''}>${rounds}</option>`,
+    );
+  }
+  return `
+    <div>
+      <label class="field-label" for="${id}">Rounds</label>
+      <select id="${id}" class="cartoon-input round-limit-select"${disabled ? ' disabled' : ''}>
+        ${options.join('')}
+      </select>
+    </div>
+  `;
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -64,6 +84,7 @@ export class LobbyView {
   private selectedPiece: PieceId = 'chef-hat';
   private roomCodeInput = '';
   private createSettings: GameSettings = {
+    roundLimit: DEFAULT_GAME_ROUNDS,
     startingCash: DEFAULT_STARTING_CASH,
     freeParkingPot: true,
     doubleGoBonus: false,
@@ -209,13 +230,16 @@ export class LobbyView {
               </div>
               <div id="lobby-tab-create">
                 <div class="settings-row">
-                  <div>
-                    <span class="field-label">Starting Cash</span>
-                    <div class="pill-group" id="landing-cash-pills">
-                      <button type="button" class="pill-choice" data-cash="1500">${CURRENCY_SYMBOL}1,500</button>
-                      <button type="button" class="pill-choice" data-cash="2000">${CURRENCY_SYMBOL}2,000</button>
-                      <button type="button" class="pill-choice" data-cash="2500">${CURRENCY_SYMBOL}2,500</button>
+                  <div class="settings-match-length">
+                    <div>
+                      <span class="field-label">Starting Cash</span>
+                      <div class="pill-group" id="landing-cash-pills">
+                        <button type="button" class="pill-choice" data-cash="1500">${CURRENCY_SYMBOL}1,500</button>
+                        <button type="button" class="pill-choice" data-cash="2000">${CURRENCY_SYMBOL}2,000</button>
+                        <button type="button" class="pill-choice" data-cash="2500">${CURRENCY_SYMBOL}2,500</button>
+                      </div>
                     </div>
+                    ${roundLimitField('landing-round-limit', this.createSettings.roundLimit)}
                   </div>
                   <label class="toggle-line">
                     <span>🥭 Free Amba &amp; Chips Pot (Taxes go to pot!)</span>
@@ -338,6 +362,11 @@ export class LobbyView {
       });
     }
 
+    const roundLimit = this.root.querySelector<HTMLSelectElement>('#landing-round-limit');
+    roundLimit?.addEventListener('change', () => {
+      this.createSettings.roundLimit = Number(roundLimit.value);
+    });
+
     const potToggle = this.root.querySelector<HTMLInputElement>('#landing-pot-toggle');
     if (potToggle) {
       potToggle.checked = this.createSettings.freeParkingPot;
@@ -451,6 +480,7 @@ export class LobbyView {
     }
     const shellScroll = shell.scrollTop;
     const contentScroll = shell.querySelector<HTMLElement>('.waiting-content')?.scrollTop ?? 0;
+    const roundLimitHadFocus = document.activeElement === shell.querySelector('#wait-round-limit');
     const me = state.players.find((p) => p.id === playerId) ?? null;
     const isHost = Boolean(playerId && state.hostId === playerId);
     const takenPieces = new Set(state.players.filter((p) => p.id !== playerId).map((p) => p.piece));
@@ -557,22 +587,25 @@ export class LobbyView {
             <div class="lobby-section">
               <h3 class="lobby-section-title">⚙️ Kitchen Rules ${isHost ? '' : '(Host Only)'}</h3>
               <div class="settings-row">
-                <div>
-                  <span class="field-label">Starting Cash</span>
-                  <div class="pill-group">
-                    ${[1500, 2000, 2500]
-                      .map(
-                        (cash) => `
-                        <button
-                          type="button"
-                          class="pill-choice ${state.settings.startingCash === cash ? 'is-active' : ''}"
-                          data-setting-cash="${cash}"
-                          ${isHost ? '' : 'disabled'}
-                        >${CURRENCY_SYMBOL}${cash.toLocaleString()}</button>
-                      `,
-                      )
-                      .join('')}
+                <div class="settings-match-length">
+                  <div>
+                    <span class="field-label">Starting Cash</span>
+                    <div class="pill-group">
+                      ${[1500, 2000, 2500]
+                        .map(
+                          (cash) => `
+                          <button
+                            type="button"
+                            class="pill-choice ${state.settings.startingCash === cash ? 'is-active' : ''}"
+                            data-setting-cash="${cash}"
+                            ${isHost ? '' : 'disabled'}
+                          >${CURRENCY_SYMBOL}${cash.toLocaleString()}</button>
+                        `,
+                        )
+                        .join('')}
+                    </div>
                   </div>
+                  ${roundLimitField('wait-round-limit', state.settings.roundLimit, !isHost)}
                 </div>
                 <label class="toggle-line">
                   <span>🥭 Free Amba &amp; Chips Pot</span>
@@ -673,6 +706,14 @@ export class LobbyView {
           this.callbacks.onUpdateSettings({ startingCash: cash });
         }
       });
+    }
+
+    const roundLimit = shell.querySelector<HTMLSelectElement>('#wait-round-limit');
+    if (isHost && roundLimit) {
+      roundLimit.addEventListener('change', () => {
+        this.callbacks.onUpdateSettings({ roundLimit: Number(roundLimit.value) });
+      });
+      if (roundLimitHadFocus) roundLimit.focus({ preventScroll: true });
     }
 
     this.root

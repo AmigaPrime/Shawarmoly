@@ -2,7 +2,7 @@ import type { ColorGroup, PieceDefinition } from './types.js';
 
 // Bump whenever GameState, PlayerState, PropertyState, or core rules change so
 // active Redis rooms and browser sessions reset cleanly instead of hitting stale schemas.
-export const GAME_SCHEMA_VERSION = 6;
+export const GAME_SCHEMA_VERSION = 7;
 
 export const CURRENCY_SYMBOL = '₪';
 
@@ -12,7 +12,9 @@ export const BOARD_SIZE = 40;
 
 export const DEFAULT_STARTING_CASH = 1500;
 export const PASS_GO_BONUS = 200;
-export const MAX_GAME_ROUNDS = 12;
+export const DEFAULT_GAME_ROUNDS = 12;
+export const MIN_GAME_ROUNDS = 1;
+export const MAX_GAME_ROUNDS = 24;
 export const MATCH_DURATION_MS = 60 * 60 * 1000;
 export const FREE_PARKING_POT_CAP = PASS_GO_BONUS;
 export const MAX_PASSIVE_INCOME = 60;

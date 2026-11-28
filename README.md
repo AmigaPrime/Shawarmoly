@@ -6,7 +6,9 @@ An Overcooked-inspired, cartoony 3D Shawarma-themed Monopoly battle built with *
 
 - **40 Iconic Israeli Tiles**: Start at *Tahana Merkazit* (`₪200`), build your empire across *South TLV Classics* (*Dabush*, *Hakosem*), *Haifa Spit Wars* (*Emil*, *Hazan*, *Bambi*), *Shuk Machne Yehuda*, *Ramat Gan Titans*, *Galilee & North*, *Tel Aviv Food Icons*, *90s Israel Nostalgia*, and *Shawarma Empire Thrones* (*Golden Spit of HaTikva*).
 - **Pita Bastas & Shipudiya Palaces**: Upgrade complete color districts with 1–4 **Pita Bastas** and top them off with a **Shipudiya Palace**.
-- **Amba Rush & Savta's Secret**: Draw classic 90s Israeli twist cards, scoop the **Free Amba & Chips Pot**, ride *Sherut Taxi #4* and *Egged Bus 480*, or survive a *Misrad HaBriut* Health Audit (unless you hold a *Clean Audit Pass*!).
+- **Amba Rush & Savta's Secret**: Draw 90s Israeli twist cards featuring Channel 2, Teapacks, ICQ, HaChartzufim, and more. Scoop the **Free Amba & Chips Pot**, ride *Sherut Taxi #4* and *Egged Bus 480*, or survive a *Misrad HaBriut* Health Audit.
+- **Doubles Wheel**: Roll doubles to spin automatically. A Pog Jackpot can pay out, a missed sherut can cost you, and a busy signal leaves your cash unchanged. Normal doubles rules still apply.
+- **Shuk Countertop**: A shawarma wrap, produce, and cookware surround the board beside a Hebrew menu card. The six [CC0 model assets](client/three/assets/shuk/ATTRIBUTION.md) are bundled with the game.
 - **8 Collectible Chef Tokens**: *Shani's Toque*, *HaTikva Spit*, *Mega Laffa*, *Amba Squeeze*, *Kadur Falafel*, *Wolt Scooter*, *Skhug Chili*, and *Mangal Tongs*.
 - **Chef Names**: Color-coded name badges float above the corresponding tokens, including when chefs share a tile.
 - **Real-Time Multiplayer & Serverless Fallback**: WebSocket rooms locally, with automatic HTTP `/api/*` fallback for Vercel serverless hosting.
@@ -17,10 +19,12 @@ An Overcooked-inspired, cartoony 3D Shawarma-themed Monopoly battle built with *
 
 ## Match length and balance model
 
-- An opening seat gets one normal turn per complete round, with normal doubles and Fated Dash rules. Order is shuffled at the start. The last solvent chef wins immediately; otherwise closing is after **12 complete rounds or 60 minutes**, whichever comes first. On serverless hosting, the next request after the deadline settles the result. Late entrants still join the current round when there is a seat, so they play fewer rounds.
+- The host chooses **1–24 rounds** when creating a room (default **12**) and can change the limit before starting. An opening seat gets one normal turn per complete round, with normal doubles and Fated Dash rules. Order is shuffled at the start. The last solvent chef wins immediately; otherwise closing is after the selected number of rounds or **60 minutes**, whichever comes first. On serverless hosting, the next request after the deadline settles the result.
+  Late entrants join the current round, so they play fewer rounds.
 - **Closing score** = cash + list price of owned properties + half the list cost of upgrades − mortgage principal − unpaid debt. Only non-bankrupt chefs qualify. Exact ties share victory. A mortgage moves principal from property equity to cash, so it cannot improve the score by itself.
 - For starting cash $C$ and fully modified rent $r$, charges are linear up to $s=0.30C$. Above that, the charge is $s+(h-s)(r-s)/(h-s+r-s)$, rounded to shekels, with $h=\lfloor0.65C\rfloor$. At the default ₪1,500, this begins softening above ₪450 and never exceeds ₪975.
 - Taxes split at most a quarter among siphoning boons; the Amba Pot holds at most ₪200. Royalties pay at most ₪60 per turn, and auction cashback refunds at most one fifth of the bid. Dice, decisions, and market position still affect results; the model bounds swings rather than promising identical win odds.
+- The Doubles Wheel picks evenly among nine slices: four gains, four fees, and one neutral result. The posted amounts sum to ₪0 and no slice moves more than ₪45. A wheel fee collects only cash on hand and never creates debt.
 
 ## Quickstart with `mise`
 

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { CURRENCY_SYMBOL, JAIL_TILE_INDEX } from '../../shared/constants';
-import type { GameEvent, GameState } from '../../shared/types';
+import type { DoublesWheelResult, GameEvent, GameState } from '../../shared/types';
 import { ShawarmolyBoard, TILE_TOP_Y, getTileWorldTransform } from './boardMesh';
 import { createFloatingTextTexture } from './materials';
 import { DiceController, PieceController } from './piecesAndDice';
@@ -17,10 +17,16 @@ const COMPACT_OVERVIEW_HALF_HEIGHT_TAN = 0.56;
 const DESKTOP_OVERVIEW_HALF_WIDTH_TAN = 0.72;
 const TAP_SLOP_SQ = 6 * 6;
 
+interface DiceReveal {
+  dice: [number, number];
+  playerId?: string;
+  wheel?: DoublesWheelResult;
+}
+
 export interface SceneCallbacks {
   onTileClick: (tileIndex: number) => void;
   onTileHover?: (tileIndex: number | null) => void;
-  onDiceSettled?: (dice: [number, number]) => void;
+  onDiceSettled?: (result: DiceReveal) => void;
   onStepHop?: () => void;
   onTurnAnimationComplete?: () => void;
 }
@@ -62,7 +68,7 @@ export class ShawarmolyScene {
   private hoveredTile: number | null = null;
 
   // Turn choreography animation state
-  private pendingDiceResult: [number, number] | null = null;
+  private pendingDiceResult: DiceReveal | null = null;
   private wasDiceRolling = false;
   private turnAnimActive = false;
   private landingBeatRemaining = 0;
@@ -504,17 +510,18 @@ export class ShawarmolyScene {
     this.syncBoardState(state);
 
     // Detect whether a new dice roll is starting
-    let rolledDice: [number, number] | null = null;
+    let rolledDice: DiceReveal | null = null;
     for (const ev of events) {
       if (ev.type === 'diceRolled' && ev.dice) {
-        rolledDice = ev.dice;
+        rolledDice = { dice: ev.dice, playerId: ev.playerId, wheel: ev.wheel };
         break;
       }
     }
 
     // HTTP polling can miss older events once the server's event buffer rolls over.
     if (!rolledDice && state.lastDice && state.lastDice.rolledAt > this.lastDiceTimestamp) {
-      rolledDice = [state.lastDice.die1, state.lastDice.die2];
+      const { die1, die2, playerId, wheel } = state.lastDice;
+      rolledDice = { dice: [die1, die2], playerId, wheel };
     }
     if (rolledDice && state.lastDice) {
       this.lastDiceTimestamp = state.lastDice.rolledAt;
@@ -586,7 +593,7 @@ export class ShawarmolyScene {
 
     if (rolledDice) {
       this.flushDeferredPopups();
-      this.dice.rollTo(rolledDice[0], rolledDice[1]);
+      this.dice.rollTo(...rolledDice.dice);
       this.pendingDiceResult = rolledDice;
       this.wasDiceRolling = true;
       this.pieces.syncPlayers(state, events, {

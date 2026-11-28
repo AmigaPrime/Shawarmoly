@@ -12,7 +12,9 @@ import {
 } from '../server/store';
 import {
   AUCTION_DURATION_MS,
+  DEFAULT_GAME_ROUNDS,
   GAME_SCHEMA_VERSION,
+  MAX_GAME_ROUNDS,
   MAX_PLAYERS,
   STARTING_REROLL_TOKENS,
 } from '../shared/constants';
@@ -424,6 +426,7 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
     // Create room + join second player
     const c1 = await postAction({ message: { type: 'createRoom', playerName: 'Host' } });
     expect(c1.data.versionedEvents).toEqual([]);
+    expect(c1.data.state?.settings.roundLimit).toBe(DEFAULT_GAME_ROUNDS);
     const roomCode = c1.data.joined!.roomCode;
     const p1 = {
       playerId: c1.data.joined!.playerId,
@@ -514,27 +517,34 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
         await postAction({
           roomCode,
           ...p2,
-          message: { type: 'updateSettings', settings: { startingCash: 1600 } },
+          message: { type: 'updateSettings', settings: { startingCash: 1600, roundLimit: 9 } },
         })
       ).status,
     ).toBe(400);
-    expect(
-      (
-        await postAction({
-          roomCode,
-          ...p1,
-          message: {
-            type: 'updateSettings',
-            settings: {
-              startingCash: 1600,
-              freeParkingPot: true,
-              doubleGoBonus: false,
-              roguelikeMode: true,
-            },
-          },
-        })
-      ).status,
-    ).toBe(200);
+    expect((await store.get(roomCode))?.state.settings.roundLimit).toBe(DEFAULT_GAME_ROUNDS);
+    const settingsUpdate = await postAction({
+      roomCode,
+      ...p1,
+      message: {
+        type: 'updateSettings',
+        settings: {
+          startingCash: 1600,
+          freeParkingPot: true,
+          doubleGoBonus: false,
+          roguelikeMode: true,
+          roundLimit: MAX_GAME_ROUNDS + 10,
+        },
+      },
+    });
+    expect(settingsUpdate.status).toBe(200);
+    expect(settingsUpdate.data.state?.settings.roundLimit).toBe(MAX_GAME_ROUNDS);
+    const partialUpdate = await postAction({
+      roomCode,
+      ...p1,
+      message: { type: 'updateSettings', settings: { startingCash: 1600 } },
+    });
+    expect(partialUpdate.status).toBe(200);
+    expect(partialUpdate.data.state?.settings.roundLimit).toBe(MAX_GAME_ROUNDS);
 
     expect((await postAction({ roomCode, ...p2, message: { type: 'addBot' } })).status).toBe(400);
     const botRes = await postAction({
@@ -579,8 +589,14 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
 
     // Create new room for gameplay + all action switch cases + expired auction + GET /api/state
     const g1 = await postAction({
-      message: { type: 'createRoom', playerName: 'P1', piece: 'chef-hat' },
+      message: {
+        type: 'createRoom',
+        playerName: 'P1',
+        piece: 'chef-hat',
+        settings: { roundLimit: 8.9 },
+      },
     });
+    expect(g1.data.state?.settings.roundLimit).toBe(8);
     const gCode = g1.data.joined!.roomCode;
     const gp1 = {
       playerId: g1.data.joined!.playerId,
@@ -619,10 +635,11 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
         await postAction({
           roomCode: gCode,
           ...gp1,
-          message: { type: 'updateSettings', settings: {} },
+          message: { type: 'updateSettings', settings: { roundLimit: 9 } },
         })
       ).status,
     ).toBe(400);
+    expect((await store.get(gCode))?.state.settings.roundLimit).toBe(8);
     expect(
       (await postAction({ roomCode: gCode, ...gp1, message: { type: 'addBot' } })).status,
     ).toBe(400);

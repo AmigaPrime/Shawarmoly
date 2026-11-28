@@ -8,7 +8,7 @@ import type { WebSocket as ServerWebSocket } from 'ws';
 import { handleApiRequest } from '../server/httpApi';
 import { createShawarmolyServer } from '../server/index';
 import { RoomManager } from '../server/roomManager';
-import { PIECE_CATALOG } from '../shared/constants';
+import { DEFAULT_GAME_ROUNDS, MIN_GAME_ROUNDS, PIECE_CATALOG } from '../shared/constants';
 import type { ClientMessage, GameEvent, GameState, ServerMessage } from '../shared/types';
 
 interface TestClient {
@@ -186,6 +186,7 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
     host.send({ type: 'createRoom', playerName: 'Chef 1', piece: 'chef-hat' });
     const joinedHost = await host.waitFor((m) => m.type === 'joined');
     if (joinedHost.type !== 'joined') throw new Error('Expected joined');
+    expect(joinedHost.state.settings.roundLimit).toBe(DEFAULT_GAME_ROUNDS);
     const roomCode = joinedHost.roomCode;
     playerIds.push(joinedHost.playerId);
     reconnectTokens.push(joinedHost.reconnectToken);
@@ -304,6 +305,48 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
     expect(rejoined.reconnectToken).toBe(reconnectTokens[1]);
     expect(rejoined.state.turnOrder).toEqual(state.turnOrder);
     expect(rejoined.state.status).toBe('playing');
+  });
+
+  it('normalizes the WebSocket round limit and only lets the host change it in the lobby', async () => {
+    activeServer = await createShawarmolyServer({ port: 0 });
+    const { port, roomManager } = activeServer;
+    const host = await connectTestClient(port);
+    host.send({ type: 'createRoom', playerName: 'Host', settings: { roundLimit: 7.8 } });
+    const created = await host.waitFor((m) => m.type === 'joined');
+    if (created.type !== 'joined') throw new Error('Expected created room');
+    expect(created.state.settings.roundLimit).toBe(7);
+
+    const { roomCode } = created;
+    const guest = await connectTestClient(port);
+    guest.send({ type: 'joinRoom', roomCode, playerName: 'Guest' });
+    await guest.waitFor((m) => m.type === 'joined');
+    await host.waitFor((m) => m.type === 'state' && m.state.players.length === 2);
+
+    guest.send({ type: 'updateSettings', settings: { roundLimit: 8 } });
+    expect(await guest.waitFor((m) => m.type === 'error')).toMatchObject({
+      message: 'Only the host can update settings',
+    });
+    expect(roomManager.getRoomState(roomCode)?.settings.roundLimit).toBe(7);
+
+    host.send({ type: 'updateSettings', settings: { roundLimit: 0 } });
+    expect(await host.waitFor((m) => m.type === 'state')).toMatchObject({
+      state: { settings: { roundLimit: MIN_GAME_ROUNDS } },
+    });
+
+    // Non-finite values serialize to null on the wire and must not reset the selection.
+    host.send({ type: 'updateSettings', settings: { roundLimit: Number.POSITIVE_INFINITY } });
+    expect(await host.waitFor((m) => m.type === 'state')).toMatchObject({
+      state: { settings: { roundLimit: MIN_GAME_ROUNDS } },
+    });
+
+    host.send({ type: 'startGame' });
+    const started = await host.waitFor((m) => m.type === 'state' && m.state.status === 'playing');
+    expect(started).toMatchObject({ state: { settings: { roundLimit: MIN_GAME_ROUNDS } } });
+    host.send({ type: 'updateSettings', settings: { roundLimit: 8 } });
+    expect(await host.waitFor((m) => m.type === 'error')).toMatchObject({
+      message: 'Can only change settings in the lobby',
+    });
+    expect(roomManager.getRoomState(roomCode)?.settings.roundLimit).toBe(MIN_GAME_ROUNDS);
   });
 
   it('admits a late player without disturbing a live auction and resumes the active seat', async () => {

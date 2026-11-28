@@ -48,6 +48,7 @@ import {
   AUCTION_DURATION_MS,
   BOARD_SIZE,
   BOON_REROLLS_PER_OFFER,
+  DEFAULT_GAME_ROUNDS,
   DEFAULT_STARTING_CASH,
   FREE_PARKING_POT_CAP,
   FREE_PARKING_TILE_INDEX,
@@ -55,7 +56,6 @@ import {
   JAIL_BAIL,
   JAIL_TILE_INDEX,
   MATCH_DURATION_MS,
-  MAX_GAME_ROUNDS,
   MAX_PASSIVE_INCOME,
   MAX_PLAYERS,
   MAX_REROLL_TOKENS,
@@ -64,8 +64,11 @@ import {
   PIECE_CATALOG,
   STARTING_REROLL_TOKENS,
 } from '../shared/constants';
+import { DOUBLES_WHEEL_OPTIONS } from '../shared/doublesWheel';
 import { getEffectivePrice } from '../shared/economy';
 import type { ColorGroup, GameCard, GameState, PieceId } from '../shared/types';
+
+const neutralWheel = () => 0;
 
 function setupPlayingGame(
   playerCount = 2,
@@ -181,6 +184,32 @@ describe('Cash history', () => {
 });
 
 describe('Match closing and balance invariants', () => {
+  it.each([1, 3])('finishes after %i rounds with one turn per chef', (roundLimit) => {
+    const lobby = createInitialGameState('ROUNDS', 'a', { roundLimit, roguelikeMode: false });
+    lobby.players.push(
+      createPlayer('a', 'A', 'chef-hat', false),
+      createPlayer('b', 'B', 'pita-wrap', false),
+    );
+    let state = startGame(lobby, 'a').state;
+    for (let round = 1; round <= roundLimit; round++) {
+      for (const id of state.turnOrder) {
+        expect(state.status).toBe('playing');
+        expect(state.roundNumber).toBe(round);
+        expect(getCurrentPlayer(state)?.id).toBe(id);
+        const player = state.players.find((p) => p.id === id)!;
+        player.position = FREE_PARKING_TILE_INDEX - 3;
+        state = rollDice(state, id, [1, 2]).state;
+        state = endTurn(state, id).state;
+      }
+    }
+
+    expect(state).toMatchObject({
+      status: 'finished',
+      finishReason: 'roundLimit',
+      roundNumber: roundLimit,
+    });
+  });
+
   it('closes after the entire final round and shares exact ties without favoring a seat', () => {
     let state = setupPlayingGame(3);
     const [first, middle, last] = getOrderedIds(state) as [string, string, string];
@@ -188,7 +217,7 @@ describe('Match closing and balance invariants', () => {
     out.bankrupt = true;
     out.cash = 100_000;
 
-    for (let round = 1; round <= MAX_GAME_ROUNDS; round++) {
+    for (let round = 1; round <= DEFAULT_GAME_ROUNDS; round++) {
       for (const id of [first, last]) {
         expect(state.status).toBe('playing');
         expect(state.roundNumber).toBe(round);
@@ -421,7 +450,7 @@ describe('Dice Rolling, Passing GO, Buying, Doubles & Jail', () => {
     state.players.find((p) => p.id === activeId)!.position = 36;
     state.phase = 'preRoll';
     const preDoubleGoCash = state.players.find((p) => p.id === activeId)!.cash;
-    const exactGo = rollDice(state, activeId, [2, 2]);
+    const exactGo = rollDice(state, activeId, [2, 2], undefined, neutralWheel);
     expect(exactGo.state.players.find((p) => p.id === activeId)!.cash).toBe(
       preDoubleGoCash + PASS_GO_BONUS * 2,
     );
@@ -441,7 +470,7 @@ describe('Dice Rolling, Passing GO, Buying, Doubles & Jail', () => {
     const activeId = getCurrentPlayer(state)!.id;
 
     // 1st doubles -> land on tile 6 -> buy -> endTurn keeps same player
-    let res = rollDice(state, activeId, [3, 3]);
+    let res = rollDice(state, activeId, [3, 3], undefined, neutralWheel);
     state = res.state;
     expect(state.lastDice?.isDoubles).toBe(true);
     if (state.phase === 'awaitingBuyDecision') {
@@ -452,7 +481,7 @@ describe('Dice Rolling, Passing GO, Buying, Doubles & Jail', () => {
     expect(state.phase).toBe('preRoll');
 
     // 2nd doubles -> move from 6 to 8
-    res = rollDice(state, activeId, [1, 1]);
+    res = rollDice(state, activeId, [1, 1], undefined, neutralWheel);
     state = res.state;
     if (state.phase === 'awaitingBuyDecision') {
       state = buyProperty(state, activeId).state;
@@ -461,12 +490,13 @@ describe('Dice Rolling, Passing GO, Buying, Doubles & Jail', () => {
     expect(getCurrentPlayer(state)!.id).toBe(activeId);
 
     // 3rd doubles -> straight to Misrad HaBriut!
-    res = rollDice(state, activeId, [2, 2]);
+    res = rollDice(state, activeId, [2, 2], undefined, neutralWheel);
     state = res.state;
     const jailedPlayer = state.players.find((p) => p.id === activeId)!;
     expect(jailedPlayer.inJail).toBe(true);
     expect(jailedPlayer.position).toBe(JAIL_TILE_INDEX);
     expect(res.events.some((e) => e.type === 'jailed')).toBe(true);
+    expect(state.lastDice?.wheel).toEqual({ index: 0, amount: 0 });
 
     // Ending turn after 3rd doubles passes turn to next player
     state = endTurn(state, activeId).state;
@@ -511,9 +541,10 @@ describe('Dice Rolling, Passing GO, Buying, Doubles & Jail', () => {
     player.inJail = true;
     player.position = JAIL_TILE_INDEX;
 
-    state = rollDice(state, pId, [4, 4]).state;
+    state = rollDice(state, pId, [4, 4], undefined, neutralWheel).state;
     player = state.players.find((p) => p.id === pId)!;
     expect(player.inJail).toBe(false);
+    expect(state.lastDice?.wheel).toEqual({ index: 0, amount: 0 });
     expect(player.position).toBe(JAIL_TILE_INDEX + 8);
 
     // 4) 1st failed roll keeps player in Misrad HaBriut
@@ -824,7 +855,7 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     let state = setupPlayingGame(3);
     const [a1, a2, a3] = getOrderedIds(state) as [string, string, string];
     state.players.find((p) => p.id === a1)!.position = 39;
-    state = rollDice(state, a1, [1, 1]).state; // lands on tile 1
+    state = rollDice(state, a1, [1, 1], undefined, neutralWheel).state; // lands on tile 1
     expect(state.phase).toBe('awaitingBuyDecision');
     expect(state.pendingTileIndex).toBe(1);
 
@@ -1053,7 +1084,8 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     player1.position = 35;
     state.properties[15]!.ownerId = p1;
 
-    state = rollDice(state, p1, [2, 2]).state; // tile 39 nominal rent 2000 softens to 842.
+    // Tile 39 nominal rent 2000 softens to 842.
+    state = rollDice(state, p1, [2, 2], undefined, neutralWheel).state;
     expect(state.phase).toBe('debt');
     expect(state.debt?.amountOwed).toBe(842);
     expect(state.debt?.creditorId).toBe(p2);
@@ -1213,7 +1245,7 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     randState = setupPlayingGame(2);
     rId = getCurrentPlayer(randState)!.id;
     randState.players.find((p) => p.id === rId)!.position = 0;
-    randState = rollDice(randState, rId, [1, 1]).state; // tile 2 (community)
+    randState = rollDice(randState, rId, [1, 1], undefined, neutralWheel).state; // community
     expect(randState.lastCard?.card.deck).toBe('community');
 
     // 1. money positive & negative (paid & debt)
@@ -1252,7 +1284,13 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
 
     s.phase = 'preRoll';
     s.players.find((p) => p.id === p1)!.position = 0;
-    s = rollDice(s, p1, [1, 1], makeCard('community', { kind: 'moveTo', tileIndex: 5 })).state;
+    s = rollDice(
+      s,
+      p1,
+      [1, 1],
+      makeCard('community', { kind: 'moveTo', tileIndex: 5 }),
+      neutralWheel,
+    ).state;
     expect(s.players.find((p) => p.id === p1)!.position).toBe(5);
 
     // 3. moveRelative (+4 and -3)
@@ -1391,6 +1429,7 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
       f1,
       [1, 1],
       makeCard('community', { kind: 'collectFromEachPlayer', amount: 50 }),
+      neutralWheel,
     ).state;
     expect(cashOf(s, f1)).toBe(DEFAULT_STARTING_CASH + 80);
     expect(cashOf(s, partialPayer.id)).toBe(0);
@@ -1406,6 +1445,7 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
       f1,
       [1, 1],
       makeCard('community', { kind: 'collectFromEachPlayer', amount: 50 }),
+      neutralWheel,
     ).state;
     expect(s.logs.at(-1)).toMatchObject({
       text: `${collector.name} collected no cash for "Test collectFromEachPlayer".`,
@@ -1507,7 +1547,7 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     // Test unowned tile 6
     state.phase = 'preRoll';
     state.players.find((p) => p.id === bot1)!.position = 4;
-    state = rollDice(state, bot1, [1, 1]).state; // tile 6 ($100)
+    state = rollDice(state, bot1, [1, 1], undefined, neutralWheel).state; // tile 6 ($100)
     expect(chooseBotAction(state, bot1)).toEqual({ type: 'buyProperty' });
     state.players.find((p) => p.id === bot1)!.cash = 10;
     expect(chooseBotAction(state, bot1)).toEqual({ type: 'declineProperty' });
@@ -1678,14 +1718,14 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     expect(state.phase).toBe('awaitingBuyDecision');
 
     const cashBeforeDash = state.players.find((p) => p.id === p1)!.cash;
-    const dashed = rerollDice(state, p1, [1, 1]); // moves from 1 to 3
+    const dashed = rerollDice(state, p1, [1, 1], undefined, neutralWheel); // moves from 1 to 3
     expect(dashed.error).toBeUndefined();
     expect(dashed.events.some((e) => e.type === 'diceRerolled')).toBe(true);
     expect(dashed.events.some((e) => e.type === 'diceRolled')).toBe(true);
     expect(dashed.state.players.find((p) => p.id === p1)!.rerollTokens).toBe(0);
     expect(dashed.state.players.find((p) => p.id === p1)!.cash).toBe(cashBeforeDash + 8);
     expect(dashed.state.players.find((p) => p.id === p1)!.position).toBe(3);
-    expect(dashed.state.logs.find(({ text }) => text.includes('Ayalon Nitro'))?.text).toBe(
+    expect(dashed.state.logs.map(({ text }) => text)).toContain(
       `${player1.name} used Fated Dash and received ₪8 from the bank (Ayalon Nitro).`,
     );
 
@@ -1804,7 +1844,7 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     };
     const p1BeforeZap = state.players.find((p) => p.id === p1)!.cash;
     const p2BeforeZap = state.players.find((p) => p.id === p2)!.cash;
-    const zapRes = rollDice(state, p1, [2, 2]);
+    const zapRes = rollDice(state, p1, [2, 2], undefined, neutralWheel);
     expect(zapRes.events.some((e) => e.type === 'lightningZap')).toBe(true);
     state = zapRes.state;
     expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1BeforeZap + 40);
@@ -2036,7 +2076,7 @@ describe('Movement through occupied tiles', () => {
     state.players.find((p) => p.id === other)!.position = 4;
     const card = CHANCE_CARDS.find((c) => c.effect.kind === 'moveRelative' && c.effect.delta < 0)!;
 
-    const { state: next, events } = rollDice(state, mover, [1, 1], card);
+    const { state: next, events } = rollDice(state, mover, [1, 1], card, neutralWheel);
     expect(events.filter(({ type }) => type === 'playerMoved')).toMatchObject([
       { fromTile: 5, toTile: 7, steps: 2 },
       { fromTile: 7, toTile: 4, steps: -3 },
@@ -2045,5 +2085,43 @@ describe('Movement through occupied tiles', () => {
     expect(next.phase).toBe('postRoll');
     expect(cashOf(next, mover)).toBe(DEFAULT_STARTING_CASH - getTile(4).taxAmount!);
     expect(cashOf(next, other)).toBe(DEFAULT_STARTING_CASH);
+  });
+});
+
+describe('Doubles wheel', () => {
+  it.each([
+    { index: 7, cash: 100, amount: 45, receipt: 'received ₪45 from the bank' },
+    { index: 8, cash: 100, amount: -45, receipt: 'paid ₪45 to the bank' },
+    { index: 8, cash: 7, amount: -7, receipt: 'paid ₪7 to the bank' },
+    { index: 8, cash: 0, amount: 0, receipt: 'No cash changed hands' },
+    { index: 0, cash: 100, amount: 0, receipt: 'No cash changed hands' },
+  ])('settles wheel slice $index with ₪$cash available', ({ index, cash, amount, receipt }) => {
+    const base = setupPlayingGame();
+    const chef = getCurrentPlayer(base)!;
+    chef.position = 16;
+    chef.cash = cash;
+    const rng = () => (index + 0.5) / DOUBLES_WHEEL_OPTIONS.length;
+
+    const { state, events } = rollDice(base, chef.id, [2, 2], undefined, rng);
+    const outcome = { index, amount };
+    expect(state.lastDice).toMatchObject({ playerId: chef.id, wheel: outcome });
+    expect(events[0]).toMatchObject({ type: 'diceRolled', playerId: chef.id, wheel: outcome });
+    expect(cashOf(state, chef.id)).toBe(cash + amount);
+    expect(state.logs.at(-1)?.text).toContain(DOUBLES_WHEEL_OPTIONS[index]!.label);
+    expect(state.logs.at(-1)?.text).toContain(receipt);
+    expect(state.debt).toBeNull();
+    expect(getCurrentPlayer(state)?.position).toBe(FREE_PARKING_TILE_INDEX);
+    expect(state.phase).toBe('postRoll');
+  });
+
+  it('does not spin on a non-double roll', () => {
+    const base = setupPlayingGame();
+    const chef = getCurrentPlayer(base)!;
+    chef.position = 16;
+
+    const { state, events } = rollDice(base, chef.id, [1, 3], undefined, () => 0.99);
+    expect(state.lastDice?.wheel).toBeUndefined();
+    expect(events[0]?.wheel).toBeUndefined();
+    expect(cashOf(state, chef.id)).toBe(chef.cash);
   });
 });
