@@ -30,6 +30,7 @@ export interface HudCallbacks {
   onOpenTrade(): void;
   onOpenBoons(playerId?: string): void;
   onOpenHelp(): void;
+  onOpenRadio(): void;
   onCycleCamera(): void;
   onToggleMute(): void;
   onSelectPlayer(playerId: string): void;
@@ -59,10 +60,19 @@ export class HudView {
   private shellEl: HTMLElement | null = null;
   private toastStackEl: HTMLElement | null = null;
   private recentToasts = new Map<string, number>();
+  private menuOpen = false;
+  private activityOpen = false;
 
   constructor(root: HTMLElement, callbacks: HudCallbacks) {
     this.root = root;
     this.callbacks = callbacks;
+    this.root.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || (!this.menuOpen && !this.activityOpen)) return;
+      event.stopPropagation();
+      this.setMenuOpen(false);
+      this.setActivityOpen(false);
+      this.shellEl?.querySelector<HTMLButtonElement>('#hud-menu-toggle')?.focus();
+    });
   }
 
   render(
@@ -79,6 +89,11 @@ export class HudView {
 
     this.ensureContainer();
     if (!this.shellEl) return;
+
+    const oldRail = this.shellEl.querySelector('.hud-players-rail');
+    const railScrollLeft = oldRail?.scrollLeft ?? 0;
+    const railScrollTop = oldRail?.scrollTop ?? 0;
+    const focused = this.shellEl.contains(document.activeElement) ? document.activeElement?.id : '';
 
     this.root.classList.remove('is-hidden');
 
@@ -106,7 +121,7 @@ export class HudView {
 
     const potHtml = state.settings.freeParkingPot
       ? `<div class="hud-pill hud-pot-pill" title="Free Amba &amp; Chips Pot">
-          <span>🥭 Amba Pot: ${CURRENCY_SYMBOL}${state.freeParkingPot.toLocaleString()}</span>
+          <span>🥭 <span class="hud-pot-label">Amba Pot: </span>${CURRENCY_SYMBOL}${state.freeParkingPot.toLocaleString()}</span>
         </div>`
       : '';
 
@@ -116,7 +131,7 @@ export class HudView {
       : `Hafla Heat Lv.${state.heatLevel} • +${heatRentBonusPct}% global rent`;
     const heatHtml = state.settings.roguelikeMode
       ? `<button type="button" class="hud-heat-pill" id="hud-heat-pill" title="${escapeHtml(mutatorTooltip)}">
-          <span class="hud-heat-level">🔥 Heat ${state.heatLevel}</span>
+          <span class="hud-heat-level">🔥 <span class="hud-heat-label">Heat </span>${state.heatLevel}</span>
           ${
             state.activeMutator
               ? `<span class="hud-mutator-tag" style="border-color: ${state.activeMutator.color};">${state.activeMutator.emoji} ${escapeHtml(state.activeMutator.name)}</span>`
@@ -226,44 +241,61 @@ export class HudView {
       myOwnedCount,
       animationStatus,
     );
-
+    this.shellEl.classList.toggle('is-menu-open', this.menuOpen);
+    this.shellEl.classList.toggle('is-activity-open', this.activityOpen);
     this.shellEl.innerHTML = `
       <div class="hud-topbar">
         <div class="hud-top-left">
           <button type="button" class="btn btn-cream btn-sm" id="hud-copy-room" title="Copy Room Code / Invite Link">
-            🏷️ ${escapeHtml(state.roomCode)} 📋
+            <span class="hud-room-icon" aria-hidden="true">🏷️</span>
+            <span class="hud-room-label" aria-hidden="true">ROOM</span>
+            ${escapeHtml(state.roomCode)}
+            <span class="hud-room-icon" aria-hidden="true">📋</span>
           </button>
           ${potHtml}
           ${heatHtml}
         </div>
 
         <div class="hud-top-center">
-          <div class="hud-pill hud-turn-banner ${isMyTurn ? 'is-my-turn' : ''} ${inDebt ? 'is-debt' : ''}">
+          <div class="hud-pill hud-turn-banner ${isMyTurn ? 'is-my-turn' : ''} ${inDebt ? 'is-debt' : ''}" role="status">
             <span>${turnBannerInfo}</span>
           </div>
           ${diceHtml}
         </div>
 
         <div class="hud-top-right">
-          <button type="button" class="btn btn-cream btn-sm" id="hud-camera" title="Cycle Camera (C)">
+          <button type="button" class="btn btn-cream btn-sm" id="hud-camera" title="Cycle Camera (C)" aria-label="Cycle camera: ${CAMERA_LABELS[cameraPreset]}">
             ${CAMERA_LABELS[cameraPreset]}
           </button>
-          <button type="button" class="btn btn-cream btn-sm" id="hud-mute" title="Toggle Sound">
-            ${muted ? '🔇 Muted' : '🔊 SFX'}
-          </button>
-          <button type="button" class="btn btn-gold btn-sm" id="hud-help" title="Rules & Controls">
-            ❓
-          </button>
-          <button type="button" class="btn btn-paprika btn-sm" id="hud-leave" title="Leave Room">
-            🚪
-          </button>
+          <button type="button" class="btn btn-cream hud-mobile-control" id="hud-menu-toggle" aria-label="Table menu" aria-controls="hud-menu-panel" aria-expanded="${this.menuOpen}">☰</button>
+          <button type="button" class="hud-menu-scrim" id="hud-menu-dismiss" aria-hidden="true" tabindex="-1"></button>
+          <div class="hud-menu-panel" id="hud-menu-panel">
+            <button type="button" class="btn btn-cream btn-sm hud-mobile-control" id="hud-activity">🧾 Activity</button>
+            <button type="button" class="btn btn-cream btn-sm hud-mobile-control" id="hud-radio">📻 Radio</button>
+            <button type="button" class="btn btn-cream btn-sm" id="hud-mute" title="Toggle Sound">
+              ${muted ? '🔇 Muted' : '🔊 SFX'}
+            </button>
+            <button type="button" class="btn btn-gold btn-sm" id="hud-help" title="Rules & Controls" aria-label="Rules and controls">
+              ❓<span class="hud-mobile-control"> Rules &amp; Controls</span>
+            </button>
+            <button type="button" class="btn btn-paprika btn-sm" id="hud-leave" title="Leave Room" aria-label="Leave room">
+              🚪<span class="hud-mobile-control"> Leave Room</span>
+            </button>
+          </div>
         </div>
       </div>
 
       <div class="hud-middle">
         <div class="hud-left-column">
-          <div class="hud-players-rail">${playersHtml}</div>
-          <div class="hud-log-feed">${logsHtml}</div>
+          <span class="hud-rail-title">At the table</span>
+          <div class="hud-players-rail" role="group" aria-label="Chefs at the table">${playersHtml}</div>
+          <div class="hud-log-feed">
+            <div class="hud-activity-head">
+              <strong>Kitchen activity</strong>
+              <button type="button" class="btn btn-cream" id="hud-activity-close" aria-label="Close activity">×</button>
+            </div>
+            ${logsHtml}
+          </div>
         </div>
       </div>
 
@@ -273,6 +305,12 @@ export class HudView {
     `;
 
     this.bindEvents(playerId);
+    this.shellEl.querySelector('.hud-players-rail')?.scrollTo(railScrollLeft, railScrollTop);
+    if (focused) {
+      this.shellEl
+        .querySelector<HTMLElement>(`#${CSS.escape(focused)}`)
+        ?.focus({ preventScroll: true });
+    }
   }
 
   showToast(message: string, tone: 'info' | 'money' | 'danger' | 'card' | 'win' = 'info'): void {
@@ -312,6 +350,8 @@ export class HudView {
 
   hide(): void {
     this.root.classList.add('is-hidden');
+    this.menuOpen = false;
+    this.activityOpen = false;
     if (this.shellEl) {
       this.shellEl.innerHTML = '';
     }
@@ -410,7 +450,7 @@ export class HudView {
   ): string {
     if (animationStatus) {
       const chipText = animationStatus.phase === 'rolling' ? '🎲 Rolling...' : '👟 Moving...';
-      return `<span class="badge badge-host" style="font-size: 0.9rem; padding: 7px 16px; text-transform: none;">${chipText}</span>`;
+      return `<span class="badge badge-host hud-rolling-chip">${chipText}</span>`;
     }
 
     if (!me || me.bankrupt || state.status === 'finished' || state.phase === 'minigame') {
@@ -511,6 +551,18 @@ export class HudView {
     return buttons.join('');
   }
 
+  private setMenuOpen(open: boolean): void {
+    this.menuOpen = open;
+    this.shellEl?.classList.toggle('is-menu-open', open);
+    this.shellEl?.querySelector('#hud-menu-toggle')?.setAttribute('aria-expanded', String(open));
+    if (open) this.setActivityOpen(false);
+  }
+
+  private setActivityOpen(open: boolean): void {
+    this.activityOpen = open;
+    this.shellEl?.classList.toggle('is-activity-open', open);
+  }
+
   private bindEvents(playerId: string): void {
     if (!this.shellEl) return;
 
@@ -523,10 +575,31 @@ export class HudView {
     this.shellEl.querySelector('#hud-camera')?.addEventListener('click', () => {
       this.callbacks.onCycleCamera();
     });
+    this.shellEl.querySelector('#hud-menu-toggle')?.addEventListener('click', () => {
+      this.setMenuOpen(!this.menuOpen);
+    });
+    this.shellEl.querySelector('#hud-menu-dismiss')?.addEventListener('click', () => {
+      this.setMenuOpen(false);
+    });
+    this.shellEl.querySelector('#hud-activity')?.addEventListener('click', () => {
+      this.setMenuOpen(false);
+      this.setActivityOpen(true);
+      this.shellEl?.querySelector<HTMLButtonElement>('#hud-activity-close')?.focus();
+    });
+    this.shellEl.querySelector('#hud-activity-close')?.addEventListener('click', () => {
+      this.setActivityOpen(false);
+      this.shellEl?.querySelector<HTMLButtonElement>('#hud-menu-toggle')?.focus();
+    });
+    this.shellEl.querySelector('#hud-radio')?.addEventListener('click', () => {
+      this.setMenuOpen(false);
+      this.callbacks.onOpenRadio();
+    });
     this.shellEl.querySelector('#hud-mute')?.addEventListener('click', () => {
+      this.setMenuOpen(false);
       this.callbacks.onToggleMute();
     });
     this.shellEl.querySelector('#hud-help')?.addEventListener('click', () => {
+      this.setMenuOpen(false);
       this.callbacks.onOpenHelp();
     });
     this.shellEl.querySelector('#hud-leave')?.addEventListener('click', () => {

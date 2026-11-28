@@ -275,6 +275,12 @@ export class MizrahiRadio {
     this.loadYouTubeApi();
   }
 
+  openTuner(): void {
+    this.drawerOpen = true;
+    this.updateUI();
+    this.drawerEl.querySelector<HTMLButtonElement>('[data-radio-action="close-drawer"]')?.focus();
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;

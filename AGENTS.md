@@ -18,6 +18,10 @@ Fast auto-fix for formatting and import sorting:
 mise run format
 ```
 
+## Publishing Changes
+
+After verification, commit the changes for the completed task and push to the branch's configured upstream. Leave unrelated changes out of the commit. Do not force-push.
+
 ## Architecture Map
 
 | Path | Purpose |

@@ -7,6 +7,16 @@ import { DiceController, PieceController } from './piecesAndDice';
 
 export type CameraPreset = 'isometric' | 'top' | 'follow' | 'plaza';
 
+const COMPACT_VIEWPORT =
+  '(max-width: 700px), (orientation: landscape) and (max-height: 540px), (pointer: coarse) and (max-width: 1024px)';
+const BASE_CAMERA_FOV = 44;
+const BASE_HALF_FOV_TAN = Math.tan(THREE.MathUtils.degToRad(BASE_CAMERA_FOV / 2));
+// At the isometric radius and angle, the board's outer corners need these
+// minimum view slopes, including a little room for trim and pieces.
+const OVERVIEW_HALF_WIDTH_TAN = 0.72;
+const COMPACT_OVERVIEW_HALF_HEIGHT_TAN = 0.68;
+const TAP_SLOP_SQ = 6 * 6;
+
 export interface SceneCallbacks {
   onTileClick: (tileIndex: number) => void;
   onTileHover?: (tileIndex: number | null) => void;
@@ -24,6 +34,13 @@ interface FloatingPopup {
   duration: number;
 }
 
+interface PointerContact {
+  id: number;
+  isTouch: boolean;
+  x: number;
+  y: number;
+}
+
 export class ShawarmolyScene {
   private readonly container: HTMLElement;
   private readonly callbacks: SceneCallbacks;
@@ -35,6 +52,8 @@ export class ShawarmolyScene {
   private readonly dice: DiceController;
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointerNdc = new THREE.Vector2();
+  private readonly tileMeshes: THREE.Mesh[];
+  private readonly tileHits: THREE.Intersection[] = [];
   private readonly popups: FloatingPopup[] = [];
 
   private preset: CameraPreset = 'isometric';
@@ -54,13 +73,18 @@ export class ShawarmolyScene {
   private desiredTarget = new THREE.Vector3(0, 0.3, 0);
   private currentSpherical = new THREE.Spherical(23.5, 0.84, 0.42);
   private desiredSpherical = new THREE.Spherical(23.5, 0.84, 0.42);
+  private readonly cameraOffset = new THREE.Vector3();
+  private readonly panForward = new THREE.Vector3();
+  private readonly panRight = new THREE.Vector3();
+  private readonly renderSize = new THREE.Vector2();
+  private readonly compactViewport = window.matchMedia(COMPACT_VIEWPORT);
+  private touchPanPerPixel = 0;
 
-  // Pointer & touch interaction state
-  private isDragging = false;
+  // Capture all board contacts; the first two touches drive a pinch.
+  private readonly pointers: PointerContact[] = [];
+  private readonly tapStart = new THREE.Vector2();
+  private tapPending = false;
   private dragMode: 'orbit' | 'pan' = 'orbit';
-  private prevPointerPos = { x: 0, y: 0 };
-  private pointerMovedDist = 0;
-  private activePinchDist: number | null = null;
 
   private rafId: number | null = null;
   private lastTime = performance.now();
@@ -83,12 +107,10 @@ export class ShawarmolyScene {
 
   private readonly onPointerDownBound: (e: PointerEvent) => void;
   private readonly onPointerMoveBound: (e: PointerEvent) => void;
-  private readonly onPointerUpBound: (e: PointerEvent) => void;
+  private readonly onPointerEndBound: (e: PointerEvent) => void;
+  private readonly onPointerLeaveBound: (e: PointerEvent) => void;
   private readonly onWheelBound: (e: WheelEvent) => void;
   private readonly onContextMenuBound: (e: MouseEvent) => void;
-  private readonly onTouchStartBound: (e: TouchEvent) => void;
-  private readonly onTouchMoveBound: (e: TouchEvent) => void;
-  private readonly onTouchEndBound: () => void;
   private readonly onWindowResizeBound: () => void;
 
   constructor(container: HTMLElement, callbacks: SceneCallbacks) {
@@ -102,15 +124,17 @@ export class ShawarmolyScene {
     const width = Math.max(1, container.clientWidth || window.innerWidth);
     const height = Math.max(1, container.clientHeight || window.innerHeight);
 
-    this.camera = new THREE.PerspectiveCamera(44, width / height, 0.5, 120);
+    this.camera = new THREE.PerspectiveCamera(BASE_CAMERA_FOV, width / height, 0.5, 120);
+    this.updateCameraLens(width, height);
     this.updateCameraTransform(1);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.setSize(width, height);
+    const maxPixelRatio = window.matchMedia('(pointer: coarse)').matches ? 1.5 : 2;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxPixelRatio));
+    this.renderer.setSize(width, height, false);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.06;
@@ -119,6 +143,7 @@ export class ShawarmolyScene {
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
+    this.renderer.domElement.style.cursor = 'grab';
     this.renderer.domElement.style.touchAction = 'none';
 
     container.appendChild(this.renderer.domElement);
@@ -126,6 +151,7 @@ export class ShawarmolyScene {
     this.setupLighting();
 
     this.board = new ShawarmolyBoard();
+    this.tileMeshes = Array.from(this.board.tileMeshes.values());
     this.scene.add(this.board.group);
 
     this.pieces = new PieceController();
@@ -138,27 +164,23 @@ export class ShawarmolyScene {
     const dom = this.renderer.domElement;
     this.onPointerDownBound = this.handlePointerDown.bind(this);
     this.onPointerMoveBound = this.handlePointerMove.bind(this);
-    this.onPointerUpBound = this.handlePointerUp.bind(this);
+    this.onPointerEndBound = this.handlePointerEnd.bind(this);
+    this.onPointerLeaveBound = this.handlePointerLeave.bind(this);
     this.onWheelBound = this.handleWheel.bind(this);
     this.onContextMenuBound = (e: MouseEvent) => e.preventDefault();
-    this.onTouchStartBound = this.handleTouchStart.bind(this);
-    this.onTouchMoveBound = this.handleTouchMove.bind(this);
-    this.onTouchEndBound = () => {
-      this.activePinchDist = null;
-    };
     this.onWindowResizeBound = this.handleResize.bind(this);
 
     dom.addEventListener('pointerdown', this.onPointerDownBound);
-    window.addEventListener('pointermove', this.onPointerMoveBound);
-    window.addEventListener('pointerup', this.onPointerUpBound);
+    dom.addEventListener('pointermove', this.onPointerMoveBound);
+    dom.addEventListener('pointerup', this.onPointerEndBound);
+    dom.addEventListener('pointercancel', this.onPointerEndBound);
+    dom.addEventListener('lostpointercapture', this.onPointerEndBound);
+    dom.addEventListener('pointerleave', this.onPointerLeaveBound);
     dom.addEventListener('wheel', this.onWheelBound, { passive: false });
     dom.addEventListener('contextmenu', this.onContextMenuBound);
-    dom.addEventListener('touchstart', this.onTouchStartBound, { passive: true });
-    dom.addEventListener('touchmove', this.onTouchMoveBound, { passive: false });
-    dom.addEventListener('touchend', this.onTouchEndBound);
 
     if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => this.handleResize());
+      this.resizeObserver = new ResizeObserver(this.onWindowResizeBound);
       this.resizeObserver.observe(container);
     }
     window.addEventListener('resize', this.onWindowResizeBound);
@@ -199,94 +221,145 @@ export class ShawarmolyScene {
     if (this.disposed) return;
     const width = Math.max(1, this.container.clientWidth || window.innerWidth);
     const height = Math.max(1, this.container.clientHeight || window.innerHeight);
-    this.camera.aspect = width / height;
+    this.updateCameraLens(width, height);
+    this.renderer.getSize(this.renderSize);
+    if (width !== this.renderSize.x || height !== this.renderSize.y) {
+      this.renderer.setSize(width, height, false);
+    }
+  }
+
+  private updateCameraLens(width: number, height: number): void {
+    const aspect = width / height;
+    const halfFovTan = Math.max(
+      BASE_HALF_FOV_TAN,
+      OVERVIEW_HALF_WIDTH_TAN / aspect,
+      this.compactViewport.matches ? COMPACT_OVERVIEW_HALF_HEIGHT_TAN : 0,
+    );
+    this.camera.aspect = aspect;
+    this.camera.zoom = BASE_HALF_FOV_TAN / halfFovTan;
     this.camera.updateProjectionMatrix();
-    this.renderer.setSize(width, height);
+    this.touchPanPerPixel = (2 * halfFovTan) / height;
   }
 
   private handlePointerDown(e: PointerEvent): void {
-    this.isDragging = true;
-    this.dragMode = e.button === 2 || e.shiftKey ? 'pan' : 'orbit';
-    this.prevPointerPos = { x: e.clientX, y: e.clientY };
-    this.pointerMovedDist = 0;
+    if (e.button !== 0 && e.button !== 2) return;
+    const isTouch = e.pointerType === 'touch';
+    const first = this.pointers[0];
+    if (first && (!first.isTouch || !isTouch)) return;
+
+    this.renderer.domElement.setPointerCapture(e.pointerId);
+    this.pointers.push({ id: e.pointerId, isTouch, x: e.clientX, y: e.clientY });
+    this.tapPending = !first && e.button === 0;
+    if (!first) {
+      this.tapStart.set(e.clientX, e.clientY);
+      this.dragMode = !isTouch && (e.button === 2 || e.shiftKey) ? 'pan' : 'orbit';
+    }
+    this.setHoveredTile(null);
   }
 
   private handlePointerMove(e: PointerEvent): void {
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) {
-      this.pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      this.pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    if (this.pointers.length === 0) {
+      if (e.pointerType !== 'touch') {
+        this.setHoveredTile(this.tileAtPointer(e.clientX, e.clientY));
+      }
+      return;
     }
 
-    if (this.isDragging) {
-      const dx = e.clientX - this.prevPointerPos.x;
-      const dy = e.clientY - this.prevPointerPos.y;
-      this.prevPointerPos = { x: e.clientX, y: e.clientY };
-      this.pointerMovedDist += Math.hypot(dx, dy);
-
-      if (this.dragMode === 'orbit') {
+    const index = this.pointerIndex(e.pointerId);
+    if (index < 0) return;
+    const pointer = this.pointers[index];
+    let dx = e.clientX - pointer.x;
+    let dy = e.clientY - pointer.y;
+    if (index < 2 && this.pointers.length > 1) {
+      const other = this.pointers[1 - index];
+      const prevDistance = Math.hypot(pointer.x - other.x, pointer.y - other.y);
+      const distance = Math.hypot(e.clientX - other.x, e.clientY - other.y);
+      this.zoomBy(Math.max(1, prevDistance) / Math.max(1, distance));
+      this.panCamera(dx / 2, dy / 2, true);
+    } else if (index === 0) {
+      if (this.tapPending && this.outsideTapSlop(e.clientX, e.clientY)) {
+        this.tapPending = false;
+        if (pointer.isTouch) {
+          dx = e.clientX - this.tapStart.x;
+          dy = e.clientY - this.tapStart.y;
+        }
+      }
+      if (this.dragMode === 'pan') {
+        this.panCamera(dx, dy, false);
+      } else if (!pointer.isTouch || !this.tapPending) {
         this.desiredSpherical.theta -= dx * 0.007;
         this.desiredSpherical.phi = THREE.MathUtils.clamp(
           this.desiredSpherical.phi - dy * 0.007,
           0.25,
           1.28,
         );
-      } else {
-        const panScale = this.desiredSpherical.radius * 0.0014;
-        const forward = new THREE.Vector3();
-        this.camera.getWorldDirection(forward);
-        forward.y = 0;
-        forward.normalize();
-        const right = new THREE.Vector3()
-          .crossVectors(forward, new THREE.Vector3(0, 1, 0))
-          .normalize();
-
-        this.desiredTarget.addScaledVector(right, -dx * panScale);
-        this.desiredTarget.addScaledVector(forward, dy * panScale);
-        this.desiredTarget.x = THREE.MathUtils.clamp(this.desiredTarget.x, -11, 11);
-        this.desiredTarget.z = THREE.MathUtils.clamp(this.desiredTarget.z, -11, 11);
       }
-      return;
     }
+    pointer.x = e.clientX;
+    pointer.y = e.clientY;
+  }
 
-    // Hover raycast only when pointer is over the canvas
-    if (
-      e.clientX >= rect.left &&
-      e.clientX <= rect.right &&
-      e.clientY >= rect.top &&
-      e.clientY <= rect.bottom
-    ) {
-      const hitTile = this.raycastTile();
-      if (hitTile !== this.hoveredTile) {
-        this.hoveredTile = hitTile;
-        this.board.setHoverTile(hitTile);
-        this.renderer.domElement.style.cursor = hitTile !== null ? 'pointer' : 'grab';
-        this.callbacks.onTileHover?.(hitTile);
-      }
+  private handlePointerEnd(e: PointerEvent): void {
+    const index = this.pointerIndex(e.pointerId);
+    if (index < 0) return;
+    const isTouch = this.pointers[index].isTouch;
+    const released = e.type === 'pointerup';
+    const inspect =
+      released && this.tapPending && e.button === 0 && !this.outsideTapSlop(e.clientX, e.clientY);
+    this.pointers.splice(index, 1);
+    this.tapPending = false;
+
+    if (released && (inspect || !isTouch)) {
+      const hitTile = this.tileAtPointer(e.clientX, e.clientY);
+      if (!isTouch) this.setHoveredTile(hitTile);
+      if (inspect && hitTile !== null) this.callbacks.onTileClick(hitTile);
     }
   }
 
-  private handlePointerUp(e: PointerEvent): void {
-    const wasDragging = this.isDragging;
-    this.isDragging = false;
-    if (!wasDragging) return;
+  private handlePointerLeave(e: PointerEvent): void {
+    if (e.pointerType !== 'touch') this.setHoveredTile(null);
+  }
 
-    if (e.button === 0 && this.pointerMovedDist <= 6) {
-      const rect = this.renderer.domElement.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        this.pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-        this.pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-        const hitTile = this.raycastTile();
-        if (hitTile !== null) {
-          this.callbacks.onTileClick(hitTile);
-        }
-      }
+  private pointerIndex(id: number): number {
+    for (let i = 0; i < this.pointers.length; i++) {
+      if (this.pointers[i].id === id) return i;
     }
+    return -1;
+  }
+
+  private outsideTapSlop(x: number, y: number): boolean {
+    const dx = x - this.tapStart.x;
+    const dy = y - this.tapStart.y;
+    return dx * dx + dy * dy > TAP_SLOP_SQ;
+  }
+
+  private panCamera(dx: number, dy: number, isTouch: boolean): void {
+    const panScale = this.desiredSpherical.radius * (isTouch ? this.touchPanPerPixel : 0.0014);
+    this.camera.getWorldDirection(this.panForward);
+    this.panForward.y = 0;
+    this.panForward.normalize();
+    this.panRight.set(-this.panForward.z, 0, this.panForward.x);
+
+    this.desiredTarget.addScaledVector(this.panRight, -dx * panScale);
+    this.desiredTarget.addScaledVector(this.panForward, dy * panScale);
+    this.desiredTarget.x = THREE.MathUtils.clamp(this.desiredTarget.x, -11, 11);
+    this.desiredTarget.z = THREE.MathUtils.clamp(this.desiredTarget.z, -11, 11);
+  }
+
+  private setHoveredTile(tileIndex: number | null): void {
+    if (this.hoveredTile === tileIndex) return;
+    this.hoveredTile = tileIndex;
+    this.board.setHoverTile(tileIndex);
+    this.renderer.domElement.style.cursor = tileIndex !== null ? 'pointer' : 'grab';
+    this.callbacks.onTileHover?.(tileIndex);
   }
 
   private handleWheel(e: WheelEvent): void {
     e.preventDefault();
-    const factor = 1 + Math.sign(e.deltaY) * 0.08;
+    this.zoomBy(1 + Math.sign(e.deltaY) * 0.08);
+  }
+
+  public zoomBy(factor: number): void {
     this.desiredSpherical.radius = THREE.MathUtils.clamp(
       this.desiredSpherical.radius * factor,
       7.5,
@@ -294,36 +367,26 @@ export class ShawarmolyScene {
     );
   }
 
-  private handleTouchStart(e: TouchEvent): void {
-    if (e.touches.length === 2) {
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      this.activePinchDist = Math.hypot(dx, dy);
+  private tileAtPointer(x: number, y: number): number | null {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (
+      rect.width <= 0 ||
+      rect.height <= 0 ||
+      x < rect.left ||
+      x > rect.right ||
+      y < rect.top ||
+      y > rect.bottom
+    ) {
+      return null;
     }
-  }
-
-  private handleTouchMove(e: TouchEvent): void {
-    if (e.touches.length === 2 && this.activePinchDist !== null) {
-      e.preventDefault();
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      const dist = Math.hypot(dx, dy);
-      const ratio = this.activePinchDist / Math.max(1, dist);
-      this.desiredSpherical.radius = THREE.MathUtils.clamp(
-        this.desiredSpherical.radius * ratio,
-        7.5,
-        36,
-      );
-      this.activePinchDist = dist;
-    }
-  }
-
-  private raycastTile(): number | null {
+    this.pointerNdc.set(
+      ((x - rect.left) / rect.width) * 2 - 1,
+      1 - ((y - rect.top) / rect.height) * 2,
+    );
     this.raycaster.setFromCamera(this.pointerNdc, this.camera);
-    const meshes = Array.from(this.board.tileMeshes.values());
-    const hits = this.raycaster.intersectObjects(meshes, false);
-    if (hits.length === 0) return null;
-    const idx = hits[0].object.userData.tileIndex;
+    this.raycaster.intersectObjects(this.tileMeshes, false, this.tileHits);
+    const idx = this.tileHits[0]?.object.userData.tileIndex;
+    this.tileHits.length = 0;
     return typeof idx === 'number' ? idx : null;
   }
 
@@ -557,7 +620,7 @@ export class ShawarmolyScene {
   }
 
   private updateCameraTransform(alpha: number): void {
-    if (this.preset === 'follow' && this.activeTurnPlayerId && !this.isDragging) {
+    if (this.preset === 'follow' && this.activeTurnPlayerId && this.pointers.length === 0) {
       const playerPos = this.pieces.getPlayerWorldPosition(this.activeTurnPlayerId);
       if (playerPos) {
         this.desiredTarget.set(playerPos.x * 0.78, TILE_TOP_Y + 0.4, playerPos.z * 0.78);
@@ -581,8 +644,8 @@ export class ShawarmolyScene {
       alpha,
     );
 
-    const offset = new THREE.Vector3().setFromSpherical(this.currentSpherical);
-    this.camera.position.copy(this.currentTarget).add(offset);
+    this.cameraOffset.setFromSpherical(this.currentSpherical);
+    this.camera.position.copy(this.currentTarget).add(this.cameraOffset);
     this.camera.lookAt(this.currentTarget);
   }
 
@@ -687,14 +750,18 @@ export class ShawarmolyScene {
 
     const dom = this.renderer.domElement;
     dom.removeEventListener('pointerdown', this.onPointerDownBound);
-    window.removeEventListener('pointermove', this.onPointerMoveBound);
-    window.removeEventListener('pointerup', this.onPointerUpBound);
+    dom.removeEventListener('pointermove', this.onPointerMoveBound);
+    dom.removeEventListener('pointerup', this.onPointerEndBound);
+    dom.removeEventListener('pointercancel', this.onPointerEndBound);
+    dom.removeEventListener('lostpointercapture', this.onPointerEndBound);
+    dom.removeEventListener('pointerleave', this.onPointerLeaveBound);
     dom.removeEventListener('wheel', this.onWheelBound);
     dom.removeEventListener('contextmenu', this.onContextMenuBound);
-    dom.removeEventListener('touchstart', this.onTouchStartBound);
-    dom.removeEventListener('touchmove', this.onTouchMoveBound);
-    dom.removeEventListener('touchend', this.onTouchEndBound);
     window.removeEventListener('resize', this.onWindowResizeBound);
+    for (const { id } of this.pointers) {
+      if (dom.hasPointerCapture(id)) dom.releasePointerCapture(id);
+    }
+    this.pointers.length = 0;
 
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();

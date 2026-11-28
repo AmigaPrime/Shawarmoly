@@ -1,4 +1,6 @@
 import './styles.css';
+import './mobile-board.css';
+import './mobile-overlays.css';
 
 import { getTile } from '../shared/boardData';
 import { CURRENCY_SYMBOL } from '../shared/constants';
@@ -124,12 +126,23 @@ function bootstrap(): void {
     },
   });
 
+  document.getElementById('board-zoom-out')?.addEventListener('click', () => scene.zoomBy(1.18));
+  document.getElementById('board-zoom-in')?.addEventListener('click', () => scene.zoomBy(1 / 1.18));
+  document.getElementById('board-center')?.addEventListener('click', () => {
+    sound.playClick();
+    cameraPreset = 'isometric';
+    scene.setCameraPreset(cameraPreset);
+    renderAll();
+  });
+
   const renderAll = (): void => {
     lobby.render(gameState, playerId, initialRoomCode);
     if (gameState && playerId && gameState.status !== 'lobby') {
       hud.render(gameState, playerId, sound.isMuted(), cameraPreset, getAnimationStatus());
+      document.body.classList.add('is-playing');
       modals.syncState(gameState, playerId);
     } else {
+      document.body.classList.remove('is-playing');
       hud.hide();
       if (!gameState || gameState.status === 'lobby') {
         modals.closeAll();
@@ -543,6 +556,10 @@ function bootstrap(): void {
       sound.playClick();
       modals.openHelp();
     },
+    onOpenRadio: () => {
+      sound.playClick();
+      radio.openTuner();
+    },
     onCycleCamera: () => {
       sound.playClick();
       cycleCamera();
@@ -660,7 +677,13 @@ function bootstrap(): void {
       return;
     }
 
-    if (e.code === 'Space' && gameState && playerId && gameState.status === 'playing') {
+    if (
+      e.code === 'Space' &&
+      !(e.target instanceof HTMLButtonElement) &&
+      gameState &&
+      playerId &&
+      gameState.status === 'playing'
+    ) {
       const currentTurnId = gameState.turnOrder[gameState.currentTurnIndex];
       if (currentTurnId === playerId && gameState.phase === 'preRoll') {
         e.preventDefault();

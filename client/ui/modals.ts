@@ -823,15 +823,16 @@ export class ModalManager {
       })
       .join('');
 
+    const previousScroll = this.root.querySelector<HTMLElement>('.auction-card')?.scrollTop ?? 0;
     this.root.innerHTML = `
       <div class="modal-backdrop">
-        <div class="modal-card">
+        <div class="modal-card auction-card">
           <div class="deed-header" style="background: ${headerBg}; color: ${headerFg}; padding: 12px 16px;">
             <div class="deed-district">🔨 LIVE KITCHEN AUCTION</div>
             <h2 class="deed-title">${escapeHtml(tile.name)} (List ${CURRENCY_SYMBOL}${tile.price ?? 0})</h2>
           </div>
 
-          <div style="display:flex;justify-content:space-between;align-items:center;font-weight:800;font-size:0.86rem;">
+          <div class="auction-time" style="display:flex;justify-content:space-between;align-items:center;font-weight:800;font-size:0.86rem;">
             <span>Time Remaining</span>
             <span id="auction-seconds-label">--s</span>
           </div>
@@ -839,6 +840,7 @@ export class ModalManager {
             <div class="auction-timer-fill" id="auction-timer-fill" style="width: 100%;"></div>
           </div>
 
+          <div class="auction-overview">
           <div class="auction-bid-box">
             <div>
               <div style="font-size:0.76rem;font-weight:800;text-transform:uppercase;color:var(--espresso-soft);">
@@ -870,7 +872,9 @@ export class ModalManager {
                 </div>`
               : ''
           }
+          </div>
 
+          <div class="auction-controls">
           <div class="auction-quick-bids">
             ${quickAmounts
               .map((amt, idx) => {
@@ -907,9 +911,15 @@ export class ModalManager {
           >
             ✋ PASS AUCTION
           </button>
+          </div>
         </div>
       </div>
     `;
+
+    if (previousScroll) {
+      const card = this.root.querySelector<HTMLElement>('.auction-card');
+      if (card) card.scrollTop = previousScroll;
+    }
 
     for (const btn of this.root.querySelectorAll<HTMLButtonElement>('[data-quick-bid]')) {
       btn.addEventListener('click', () => {
@@ -1730,6 +1740,12 @@ export class ModalManager {
               • Drag to orbit · Right-drag to pan · Scroll to zoom<br/>
               • Click any 3D board tile to inspect/upgrade<br/>
               • <code>Space</code> = Roll Dice · <code>C</code> = Cycle Camera
+              <div class="help-touch-controls">
+                <strong>Touch controls:</strong><br/>
+                • Tap a board tile to inspect it<br/>
+                • Drag with one finger to orbit, drag with two to pan, or pinch to zoom<br/>
+                • Use the board’s + / − buttons to zoom and Center to reset the view
+              </div>
             </div>
           </div>
           <div class="deed-actions" style="margin-top:14px;">

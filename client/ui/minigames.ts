@@ -498,7 +498,7 @@ export class MinigameArena {
 
     this.root.innerHTML = `
       <div class="modal-backdrop mg-backdrop">
-        <div class="modal-card mg-arena-card" id="mg-arena-card" style="--mg-accent: ${def.accentColor};">
+        <div class="modal-card mg-arena-card mg-active-card mg-active-spit" id="mg-arena-card" style="--mg-accent: ${def.accentColor};">
           <div class="mg-arena-header">
             <span class="mg-game-pill">${def.emoji} ${escapeHtml(def.name)}</span>
             <span class="mg-score-badge" id="mg-score-badge">🥩 0 pts</span>
@@ -643,7 +643,7 @@ export class MinigameArena {
 
     this.root.innerHTML = `
       <div class="modal-backdrop mg-backdrop">
-        <div class="modal-card mg-arena-card" id="mg-arena-card" style="--mg-accent: ${def.accentColor};">
+        <div class="modal-card mg-arena-card mg-active-card mg-active-laffa" id="mg-arena-card" style="--mg-accent: ${def.accentColor};">
           <div class="mg-arena-header">
             <span class="mg-game-pill">${def.emoji} ${escapeHtml(def.name)}</span>
             <span class="mg-score-badge" id="mg-score-badge">🌯 0 pts</span>
@@ -799,7 +799,7 @@ export class MinigameArena {
 
     this.root.innerHTML = `
       <div class="modal-backdrop mg-backdrop">
-        <div class="modal-card mg-arena-card" style="--mg-accent: ${def.accentColor};">
+        <div class="modal-card mg-arena-card mg-active-card mg-active-amba" style="--mg-accent: ${def.accentColor};">
           <div class="mg-arena-header">
             <span class="mg-game-pill">${def.emoji} ${escapeHtml(def.name)}</span>
             <span class="mg-score-badge" id="mg-score-badge">🥭 0 pts</span>
@@ -1000,7 +1000,7 @@ export class MinigameArena {
 
     this.root.innerHTML = `
       <div class="modal-backdrop mg-backdrop">
-        <div class="modal-card mg-arena-card" id="mg-arena-card" style="--mg-accent: ${def.accentColor};">
+        <div class="modal-card mg-arena-card mg-active-card mg-active-bamba" id="mg-arena-card" style="--mg-accent: ${def.accentColor};">
           <div class="mg-arena-header">
             <span class="mg-game-pill">${def.emoji} ${escapeHtml(def.name)}</span>
             <span class="mg-score-badge" id="mg-score-badge">🥜 0 pts</span>

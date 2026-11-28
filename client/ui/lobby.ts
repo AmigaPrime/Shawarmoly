@@ -170,7 +170,7 @@ export class LobbyView {
     this.mode = 'landing';
     this.root.innerHTML = `
       <div class="lobby-backdrop">
-        <div class="lobby-shell">
+        <div class="lobby-shell lobby-shell-landing">
           <div class="lobby-hero">
             <h1 class="lobby-logo">🥙 SHAWARMOLY</h1>
             <p class="lobby-subtitle">SHAWARMA WARS • ISRAEL 90s EDITION</p>
@@ -188,7 +188,7 @@ export class LobbyView {
                 maxlength="20"
                 placeholder="Enter your chef name..."
               />
-              <div style="margin-top: 14px;">
+              <div class="lobby-piece-field" style="margin-top: 14px;">
                 <span class="field-label">Pick Your 3D Kitchen Token</span>
                 <div class="piece-grid" id="lobby-piece-grid"></div>
               </div>
@@ -237,6 +237,9 @@ export class LobbyView {
                   id="lobby-room-code"
                   class="cartoon-input room-code-input"
                   type="text"
+                  autocapitalize="characters"
+                  autocomplete="off"
+                  spellcheck="false"
                   maxlength="4"
                   placeholder="AMBA"
                 />
@@ -440,6 +443,10 @@ export class LobbyView {
   }
 
   private renderWaitingRoom(state: GameState, playerId: string | null): void {
+    const previousShell = this.root.querySelector<HTMLElement>('.lobby-shell-waiting');
+    const previousContent = previousShell?.querySelector<HTMLElement>('.waiting-content');
+    const shellScroll = previousShell?.scrollTop ?? 0;
+    const contentScroll = previousContent?.scrollTop ?? 0;
     const me = state.players.find((p) => p.id === playerId) ?? null;
     const isHost = Boolean(playerId && state.hostId === playerId);
     const takenPieces = new Set(state.players.filter((p) => p.id !== playerId).map((p) => p.piece));
@@ -510,7 +517,8 @@ export class LobbyView {
 
     this.root.innerHTML = `
       <div class="lobby-backdrop">
-        <div class="lobby-shell">
+        <div class="lobby-shell lobby-shell-waiting">
+          <div class="waiting-content">
           <div class="waiting-header">
             <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
               <div class="room-code-pill">
@@ -533,7 +541,7 @@ export class LobbyView {
 
           <div class="lobby-grid">
             <div class="lobby-section">
-              <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
+              <div class="waiting-mascot-header" style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
                 <h3 class="lobby-section-title" style="margin: 0;">🎭 Switch Mascot</h3>
                 ${
                   isHost && state.players.length < MAX_PLAYERS
@@ -603,6 +611,7 @@ export class LobbyView {
               </div>
             </div>
           </div>
+          </div>
 
           <div class="waiting-footer">
             <button type="button" class="btn ${me?.ready ? 'btn-gold' : 'btn-cream'} btn-lg" id="btn-toggle-ready">
@@ -622,6 +631,11 @@ export class LobbyView {
         </div>
       </div>
     `;
+
+    const shell = this.root.querySelector<HTMLElement>('.lobby-shell-waiting');
+    const content = shell?.querySelector<HTMLElement>('.waiting-content');
+    if (shellScroll && shell) shell.scrollTop = shellScroll;
+    if (contentScroll && content) content.scrollTop = contentScroll;
 
     this.root
       .querySelector('#btn-dismiss-wait-err')
