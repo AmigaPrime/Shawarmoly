@@ -392,5 +392,5 @@ export type ClientMessage =
 export type ServerMessage =
   | { type: 'joined'; roomCode: string; playerId: string; reconnectToken: string; state: GameState }
   | { type: 'state'; state: GameState; events?: GameEvent[] }
-  | { type: 'error'; message: string }
+  | { type: 'error'; message: string; code?: 'SESSION_EXPIRED' | 'ROOM_EXPIRED' }
   | { type: 'pong'; serverTime: number };

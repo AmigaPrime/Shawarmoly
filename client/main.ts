@@ -158,7 +158,6 @@ function bootstrap(): void {
     animMessage = '';
     activeRollerId = null;
     activeRollerName = 'Chef';
-    modals.setAnimationHold(false);
   };
 
   const finishTurnAnimation = (): void => {
@@ -361,7 +360,9 @@ function bootstrap(): void {
       lobby.setConnecting(false);
       lobby.setError(null);
       updateRoomUrl(roomCode);
-      scene.syncState(state);
+      scene.setSelectedTile(null);
+      scene.restoreState(state);
+      modals.prepareSnapshot(state);
       renderAll();
     },
     onState: (state, events) => {
@@ -370,6 +371,7 @@ function bootstrap(): void {
 
       if (state.status === 'lobby') {
         resetTurnAnimation();
+        modals.setAnimationHold(false);
         scene.syncState(state, events);
         renderAll();
         return;
@@ -704,6 +706,7 @@ function bootstrap(): void {
     scene.dispose();
   });
 
+  lobby.setConnecting(true);
   renderAll();
   network.connect();
 }

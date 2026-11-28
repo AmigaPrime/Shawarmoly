@@ -10,7 +10,12 @@ import {
   type UpstashRestRoomStore,
   getRoomStore,
 } from '../server/store';
-import { AUCTION_DURATION_MS, GAME_SCHEMA_VERSION, MAX_PLAYERS } from '../shared/constants';
+import {
+  AUCTION_DURATION_MS,
+  GAME_SCHEMA_VERSION,
+  MAX_PLAYERS,
+  STARTING_REROLL_TOKENS,
+} from '../shared/constants';
 import type { ClientMessage, GameEvent, GameState } from '../shared/types';
 
 let activeServer: http.Server | null = null;
@@ -425,42 +430,36 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
       reconnectToken: c1.data.joined!.reconnectToken,
     };
 
-    expect(
-      (
-        await postAction({
-          roomCode,
-          playerId: p1.playerId,
-          reconnectToken: 'wrong-token',
-          message: { type: 'ping' },
-        })
-      ).status,
-    ).toBe(400);
+    const wrongToken = await postAction({
+      roomCode,
+      playerId: p1.playerId,
+      reconnectToken: 'wrong-token',
+      message: { type: 'ping' },
+    });
+    expect(wrongToken.status).toBe(400);
+    expect(wrongToken.data.code).toBe('SESSION_EXPIRED');
 
     // Token pointing to missing player (via ping AND via joinRoom reconnectToken)
     const store = new MemoryRoomStore();
     const recMut = (await store.get(roomCode))!;
     recMut.reconnectTokens['ghost-tok'] = 'ghost-id';
     await store.set(roomCode, recMut);
-    expect(
-      (
-        await postAction({
-          roomCode,
-          playerId: 'ghost-id',
-          reconnectToken: 'ghost-tok',
-          message: { type: 'ping' },
-        })
-      ).status,
-    ).toBe(400);
+    const ghostAction = await postAction({
+      roomCode,
+      playerId: 'ghost-id',
+      reconnectToken: 'ghost-tok',
+      message: { type: 'ping' },
+    });
+    expect(ghostAction.status).toBe(400);
+    expect(ghostAction.data.code).toBe('SESSION_EXPIRED');
     const ghostJoin = await postAction({
       message: { type: 'joinRoom', roomCode, playerName: 'RealNew', reconnectToken: 'ghost-tok' },
     });
-    expect(ghostJoin.status).toBe(200);
-    // Remove RealNew via leaveRoom right away so lobby still has only Host
-    await postAction({
-      roomCode,
-      playerId: ghostJoin.data.joined!.playerId,
-      reconnectToken: ghostJoin.data.joined!.reconnectToken,
-      message: { type: 'leaveRoom' },
+    expect(ghostJoin.status).toBe(400);
+    expect(ghostJoin.data.code).toBe('SESSION_EXPIRED');
+    expect(await store.get(roomCode)).toMatchObject({
+      version: recMut.version,
+      state: { players: recMut.state.players },
     });
 
     const c2 = await postAction({
@@ -600,12 +599,6 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
     for (const entry of startRes.data.versionedEvents ?? []) {
       expect(entry.version).toBe(startRes.data.version!);
     }
-
-    // Late join after start -> 400
-    expect(
-      (await postAction({ message: { type: 'joinRoom', roomCode: gCode, playerName: 'Late' } }))
-        .status,
-    ).toBe(400);
 
     // Lobby-only actions during playing -> 400
     expect(
@@ -760,6 +753,34 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
     await postAction({ roomCode: gCode, ...gp2, message: { type: 'leaveRoom' } });
     await postAction({ roomCode: gCode, ...gp1, message: { type: 'declareBankruptcy' } });
     expect((await store.get(gCode))!.state.status).toBe('finished');
+    const finished = (await store.get(gCode))!;
+    const rejectedLate = await postAction({
+      message: { type: 'joinRoom', roomCode: gCode, playerName: 'Too late' },
+    });
+    expect(rejectedLate.status).toBe(400);
+    expect(rejectedLate.data.error).toBe('Game has already finished');
+    const rejectedResume = await postAction({
+      message: {
+        type: 'joinRoom',
+        roomCode: gCode,
+        playerName: 'Guest',
+        reconnectToken: gp2.reconnectToken,
+      },
+    });
+    expect(rejectedResume.status).toBe(400);
+    expect(rejectedResume.data.code).toBe('SESSION_EXPIRED');
+    expect(await store.get(gCode)).toEqual(finished);
+    const finishedResume = await postAction({
+      message: {
+        type: 'joinRoom',
+        roomCode: gCode,
+        playerName: 'Host',
+        reconnectToken: gp1.reconnectToken,
+      },
+    });
+    expect(finishedResume.status).toBe(200);
+    expect(finishedResume.data.joined).toEqual({ roomCode: gCode, ...gp1 });
+    expect(finishedResume.data.state).toEqual(finished.state);
     await postAction({ roomCode: gCode, ...gp1, message: { type: 'leaveRoom' } });
     expect(await store.get(gCode)).toBeNull();
 
@@ -916,6 +937,122 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
     await store.set(bCode, bRec7);
     await fetch(`${base}/api/state?roomCode=${bCode}&since=0`);
     expect((await store.get(bCode))!.state.phase).toBe('choosingBoon');
+  });
+});
+
+describe('httpApi active room admission', () => {
+  it('saves late seats without resetting timers or disrupting an auction and resumes the active seat', async () => {
+    const port = await startCustomApiServer();
+    const store = new MemoryRoomStore();
+    type Session = { roomCode: string; playerId: string; reconnectToken: string };
+    const post = async (message: ClientMessage, session?: Session) => {
+      const res = await fetch(`http://127.0.0.1:${port}/api/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...session, message }),
+      });
+      return {
+        status: res.status,
+        data: (await res.json()) as {
+          code?: string;
+          joined?: Session;
+          state?: GameState;
+          version?: number;
+        },
+      };
+    };
+
+    const host = (
+      await post({
+        type: 'createRoom',
+        playerName: 'Host',
+        settings: { startingCash: 2350, roguelikeMode: true },
+      })
+    ).data.joined!;
+    const { roomCode } = host;
+    const guest = (await post({ type: 'joinRoom', roomCode, playerName: 'Guest' })).data.joined!;
+    expect((await post({ type: 'startGame' }, host)).status).toBe(200);
+    const fixture = (await store.get(roomCode))!;
+    fixture.state.currentTurnIndex = 1;
+    fixture.state.phase = 'awaitingBuyDecision';
+    fixture.state.pendingTileIndex = 1;
+    fixture.state.pendingBoon = null;
+    await store.set(roomCode, fixture);
+    const [active, bidder] =
+      fixture.state.turnOrder[1] === host.playerId ? [host, guest] : [guest, host];
+    expect((await post({ type: 'declineProperty' }, active)).status).toBe(200);
+    expect((await post({ type: 'placeBid', amount: 50 }, bidder)).status).toBe(200);
+
+    const before = (await store.get(roomCode))!;
+    before.nextBotActionAt = Date.now() + 60_000;
+    await store.set(roomCode, before);
+    const invalid = await post({
+      type: 'joinRoom',
+      roomCode,
+      playerName: 'Invalid',
+      reconnectToken: 'invalid',
+    });
+    expect(invalid.status).toBe(400);
+    expect(invalid.data.code).toBe('SESSION_EXPIRED');
+
+    const admissions = await Promise.all(
+      ['Late One', 'Late Two'].map((name) =>
+        post({ type: 'joinRoom', roomCode, playerName: name, piece: 'chef-hat' }),
+      ),
+    );
+    for (const admission of admissions) expect(admission.status).toBe(200);
+    const [first, second] = admissions.sort((a, b) => a.data.version! - b.data.version!);
+    const firstSeat = first!.data.joined!;
+    const secondSeat = second!.data.joined!;
+    const admitted = (await store.get(roomCode))!;
+    expect(admitted.version).toBe(before.version + 2);
+    expect(admitted.nextBotActionAt).toBe(before.nextBotActionAt);
+    expect(admitted.events).toEqual(before.events);
+    const newcomers = admitted.state.players.slice(2);
+    for (const newcomer of newcomers) {
+      expect(newcomer).toMatchObject({
+        position: 0,
+        cash: 2350,
+        rerollTokens: STARTING_REROLL_TOKENS,
+      });
+    }
+    expect(newcomers.map((p) => p.id)).toEqual([firstSeat.playerId, secondSeat.playerId]);
+    expect(new Set(admitted.state.players.map((p) => p.piece)).size).toBe(4);
+    expect(admitted.state).toEqual({
+      ...before.state,
+      players: [...before.state.players, ...newcomers],
+      turnOrder: [...before.state.turnOrder, firstSeat.playerId, secondSeat.playerId],
+      auction: {
+        ...before.state.auction!,
+        passedPlayerIds: [
+          ...before.state.auction!.passedPlayerIds,
+          firstSeat.playerId,
+          secondSeat.playerId,
+        ],
+      },
+    });
+
+    admitted.state.players.find((p) => p.id === active.playerId)!.connected = false;
+    admitted.lastSeen[active.playerId] = 0;
+    await store.set(roomCode, admitted);
+    const resume = await post({ type: 'joinRoom', roomCode, playerName: 'Ignored name' }, active);
+    expect(resume.status).toBe(200);
+    expect(resume.data.joined).toEqual(active);
+    expect(resume.data.state).toEqual(second!.data.state);
+    expect((await store.get(roomCode))!.lastSeen[active.playerId]).toBeGreaterThan(0);
+
+    const settled = await post({ type: 'passAuction' }, active);
+    expect(settled.status).toBe(200);
+    expect(settled.data.state?.properties[1]?.ownerId).toBe(bidder.playerId);
+    const advanced = await post({ type: 'endTurn' }, active);
+    expect(advanced.status).toBe(200);
+    expect(advanced.data.state?.pendingBoon?.playerId).toBe(firstSeat.playerId);
+    const chosen = await post(
+      { type: 'chooseBoon', boonId: advanced.data.state!.pendingBoon!.choices[0]!.id },
+      firstSeat,
+    );
+    expect(chosen.status).toBe(200);
+    expect(chosen.data.state?.phase).toBe('preRoll');
   });
 });
 

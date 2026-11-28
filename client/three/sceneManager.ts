@@ -66,7 +66,7 @@ export class ShawarmolyScene {
   private wasDiceRolling = false;
   private turnAnimActive = false;
   private landingBeatRemaining = 0;
-  private deferredPopups: Array<{ tileIndex: number; text: string; color: string }> = [];
+  private readonly deferredPopups: Array<{ tileIndex: number; text: string; color: string }> = [];
 
   // Smooth spherical camera state
   private currentTarget = new THREE.Vector3(0, 0.3, 0);
@@ -465,7 +465,21 @@ export class ShawarmolyScene {
     }
   }
 
-  public syncState(state: GameState, events?: GameEvent[]): void {
+  public restoreState(state: GameState): void {
+    this.syncBoardState(state);
+    const lastDice = state.status === 'lobby' ? null : state.lastDice;
+    this.lastDiceTimestamp = lastDice?.rolledAt ?? 0;
+    this.pendingDiceResult = null;
+    this.wasDiceRolling = false;
+    this.turnAnimActive = false;
+    this.landingBeatRemaining = 0;
+    this.deferredPopups.length = 0;
+    this.clearPopups();
+    this.dice.setResult(lastDice?.die1, lastDice?.die2);
+    this.pieces.syncPlayers(state, undefined, { snap: true });
+  }
+
+  private syncBoardState(state: GameState): void {
     this.board.syncProperties(state);
     this.activeTurnPlayerId =
       state.status === 'playing' ? (state.turnOrder[state.currentTurnIndex] ?? null) : null;
@@ -475,114 +489,105 @@ export class ShawarmolyScene {
         ? 1
         : Math.max(1, state.heatLevel ?? 1);
     this.targetHeatFactor = THREE.MathUtils.clamp((effectiveHeat - 1) / 2, 0, 1);
+  }
 
+  public syncState(state: GameState, events: GameEvent[]): void {
     if (state.status === 'lobby') {
-      this.turnAnimActive = false;
-      this.wasDiceRolling = false;
-      this.pendingDiceResult = null;
-      this.landingBeatRemaining = 0;
-      this.deferredPopups = [];
-      this.pieces.syncPlayers(state, events, {
-        startDelay: 0,
-        onStepHop: this.callbacks.onStepHop,
-      });
+      this.restoreState(state);
       return;
     }
+    this.syncBoardState(state);
 
     // Detect whether a new dice roll is starting
     let rolledDice: [number, number] | null = null;
-    if (events) {
-      for (const ev of events) {
-        if (ev.type === 'diceRolled' && ev.dice) {
-          rolledDice = [ev.dice[0], ev.dice[1]];
-          if (state.lastDice) {
-            this.lastDiceTimestamp = state.lastDice.rolledAt;
-          }
-          break;
-        }
+    for (const ev of events) {
+      if (ev.type === 'diceRolled' && ev.dice) {
+        rolledDice = ev.dice;
+        break;
       }
     }
 
+    // HTTP polling can miss older events once the server's event buffer rolls over.
     if (!rolledDice && state.lastDice && state.lastDice.rolledAt > this.lastDiceTimestamp) {
-      this.lastDiceTimestamp = state.lastDice.rolledAt;
       rolledDice = [state.lastDice.die1, state.lastDice.die2];
+    }
+    if (rolledDice && state.lastDice) {
+      this.lastDiceTimestamp = state.lastDice.rolledAt;
     }
 
     const getPlayerTile = (id?: string): number =>
       id ? (state.players.find((p) => p.id === id)?.position ?? 0) : 0;
 
     const popupsToHandle: Array<{ tileIndex: number; text: string; color: string }> = [];
-    if (events) {
-      for (const ev of events) {
-        if (ev.type === 'playerMoved' && ev.amount !== undefined) {
-          popupsToHandle.push({
-            tileIndex: 0,
-            text: `+${CURRENCY_SYMBOL}${ev.amount}`,
-            color: '#22c55e',
-          });
-        } else if (ev.type === 'propertyBought' && ev.tileIndex !== undefined) {
-          const label =
-            ev.amount !== undefined ? `BOUGHT! -${CURRENCY_SYMBOL}${ev.amount}` : 'BOUGHT!';
-          popupsToHandle.push({ tileIndex: ev.tileIndex, text: label, color: '#22c55e' });
-        } else if (ev.type === 'rentPaid' && ev.tileIndex !== undefined) {
-          popupsToHandle.push({
-            tileIndex: ev.tileIndex,
-            text: `-${CURRENCY_SYMBOL}${ev.amount ?? 0}`,
-            color: '#ef4444',
-          });
-        } else if (ev.type === 'upgraded' && ev.tileIndex !== undefined) {
-          popupsToHandle.push({ tileIndex: ev.tileIndex, text: 'BASTA UP!', color: '#facc15' });
-        } else if (ev.type === 'jailed') {
-          popupsToHandle.push({ tileIndex: JAIL_TILE_INDEX, text: 'AUDIT!', color: '#f97316' });
-        } else if (ev.type === 'auctionWon' && ev.tileIndex !== undefined) {
-          popupsToHandle.push({
-            tileIndex: ev.tileIndex,
-            text: `SOLD ${CURRENCY_SYMBOL}${ev.amount ?? 0}!`,
-            color: '#38bdf8',
-          });
-        } else if (ev.type === 'boonChosen') {
-          popupsToHandle.push({
-            tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
-            text: '👑 BOON!',
-            color: '#facc15',
-          });
-        } else if (ev.type === 'critRent') {
-          popupsToHandle.push({
-            tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
-            text: `🔥 2× CRIT! -${CURRENCY_SYMBOL}${ev.amount ?? 0}`,
-            color: '#ef4444',
-          });
-        } else if (ev.type === 'lightningZap') {
-          popupsToHandle.push({
-            tileIndex: ev.tileIndex ?? getPlayerTile(ev.targetPlayerId ?? ev.playerId),
-            text: `⚡ ZAP! -${CURRENCY_SYMBOL}${ev.amount ?? 0}`,
-            color: '#f97316',
-          });
-        } else if (ev.type === 'haflaHeatUp') {
-          popupsToHandle.push({
-            tileIndex: 0,
-            text: `🔥 HEAT LV.${state.heatLevel}!`,
-            color: '#f97316',
-          });
-        } else if (ev.type === 'diceRerolled') {
-          popupsToHandle.push({
-            tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
-            text: '⚡ FATED DASH!',
-            color: '#06b6d4',
-          });
-        } else if (ev.type === 'minigameStarted') {
-          popupsToHandle.push({
-            tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
-            text: '⚔️ SHOWDOWN!',
-            color: '#f97316',
-          });
-        } else if (ev.type === 'minigameFinished') {
-          popupsToHandle.push({
-            tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
-            text: `🏆 +${CURRENCY_SYMBOL}${ev.amount ?? 0}!`,
-            color: '#facc15',
-          });
-        }
+    for (const ev of events) {
+      if (ev.type === 'playerMoved' && ev.amount !== undefined) {
+        popupsToHandle.push({
+          tileIndex: 0,
+          text: `+${CURRENCY_SYMBOL}${ev.amount}`,
+          color: '#22c55e',
+        });
+      } else if (ev.type === 'propertyBought' && ev.tileIndex !== undefined) {
+        const label =
+          ev.amount !== undefined ? `BOUGHT! -${CURRENCY_SYMBOL}${ev.amount}` : 'BOUGHT!';
+        popupsToHandle.push({ tileIndex: ev.tileIndex, text: label, color: '#22c55e' });
+      } else if (ev.type === 'rentPaid' && ev.tileIndex !== undefined) {
+        popupsToHandle.push({
+          tileIndex: ev.tileIndex,
+          text: `-${CURRENCY_SYMBOL}${ev.amount ?? 0}`,
+          color: '#ef4444',
+        });
+      } else if (ev.type === 'upgraded' && ev.tileIndex !== undefined) {
+        popupsToHandle.push({ tileIndex: ev.tileIndex, text: 'BASTA UP!', color: '#facc15' });
+      } else if (ev.type === 'jailed') {
+        popupsToHandle.push({ tileIndex: JAIL_TILE_INDEX, text: 'AUDIT!', color: '#f97316' });
+      } else if (ev.type === 'auctionWon' && ev.tileIndex !== undefined) {
+        popupsToHandle.push({
+          tileIndex: ev.tileIndex,
+          text: `SOLD ${CURRENCY_SYMBOL}${ev.amount ?? 0}!`,
+          color: '#38bdf8',
+        });
+      } else if (ev.type === 'boonChosen') {
+        popupsToHandle.push({
+          tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
+          text: '👑 BOON!',
+          color: '#facc15',
+        });
+      } else if (ev.type === 'critRent') {
+        popupsToHandle.push({
+          tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
+          text: `🔥 2× CRIT! -${CURRENCY_SYMBOL}${ev.amount ?? 0}`,
+          color: '#ef4444',
+        });
+      } else if (ev.type === 'lightningZap') {
+        popupsToHandle.push({
+          tileIndex: ev.tileIndex ?? getPlayerTile(ev.targetPlayerId ?? ev.playerId),
+          text: `⚡ ZAP! -${CURRENCY_SYMBOL}${ev.amount ?? 0}`,
+          color: '#f97316',
+        });
+      } else if (ev.type === 'haflaHeatUp') {
+        popupsToHandle.push({
+          tileIndex: 0,
+          text: `🔥 HEAT LV.${state.heatLevel}!`,
+          color: '#f97316',
+        });
+      } else if (ev.type === 'diceRerolled') {
+        popupsToHandle.push({
+          tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
+          text: '⚡ FATED DASH!',
+          color: '#06b6d4',
+        });
+      } else if (ev.type === 'minigameStarted') {
+        popupsToHandle.push({
+          tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
+          text: '⚔️ SHOWDOWN!',
+          color: '#f97316',
+        });
+      } else if (ev.type === 'minigameFinished') {
+        popupsToHandle.push({
+          tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
+          text: `🏆 +${CURRENCY_SYMBOL}${ev.amount ?? 0}!`,
+          color: '#facc15',
+        });
       }
     }
 
@@ -647,6 +652,15 @@ export class ShawarmolyScene {
     this.cameraOffset.setFromSpherical(this.currentSpherical);
     this.camera.position.copy(this.currentTarget).add(this.cameraOffset);
     this.camera.lookAt(this.currentTarget);
+  }
+
+  private clearPopups(): void {
+    for (const p of this.popups) {
+      this.scene.remove(p.sprite);
+      p.material.dispose();
+      p.texture.dispose();
+    }
+    this.popups.length = 0;
   }
 
   private updatePopups(dt: number): void {
@@ -768,12 +782,7 @@ export class ShawarmolyScene {
       this.resizeObserver = null;
     }
 
-    for (const p of this.popups) {
-      this.scene.remove(p.sprite);
-      p.material.dispose();
-      p.texture.dispose();
-    }
-    this.popups.length = 0;
+    this.clearPopups();
 
     this.board.dispose();
     this.pieces.dispose();

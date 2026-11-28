@@ -123,6 +123,13 @@ export class ModalManager {
     }
   }
 
+  prepareSnapshot(state: GameState): void {
+    this.animationHeld = false;
+    this.lastAutoBuyKey = null;
+    this.dismissedCardAt = state.lastCard?.drawnAt ?? null;
+    this.dismissedMinigameResultId = state.lastMinigameResult?.id ?? null;
+  }
+
   syncState(state: GameState, playerId: string): void {
     this.state = state;
     this.playerId = playerId;

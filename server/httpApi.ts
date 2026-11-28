@@ -32,6 +32,7 @@ import {
   resolveExpiredMinigame,
   respondTrade,
   rollDice,
+  seatHumanPlayer,
   sellUpgrade,
   startGame,
   submitMinigameScore,
@@ -53,6 +54,11 @@ const ROOM_EXPIRED_RESPONSE = {
   ok: false,
   code: 'ROOM_EXPIRED',
   error: 'This game room expired or ended after a server update. Please start a new kitchen!',
+} as const;
+const SESSION_EXPIRED_RESPONSE = {
+  ok: false,
+  code: 'SESSION_EXPIRED',
+  error: 'Invalid player session token',
 } as const;
 
 export interface ApiHandlerOptions {
@@ -512,30 +518,34 @@ async function applyActionRequest(
       return;
     }
 
-    const token = msg.reconnectToken || body.reconnectToken;
-    if (token && record.reconnectTokens[token]) {
-      const existingPlayerId = record.reconnectTokens[token];
+    const token = msg.reconnectToken !== undefined ? msg.reconnectToken : body.reconnectToken;
+    if (token !== undefined) {
+      const existingPlayerId =
+        typeof token === 'string' ? record.reconnectTokens[token] : undefined;
       const existingPlayer = record.state.players.find((p) => p.id === existingPlayerId);
-      if (existingPlayer) {
-        existingPlayer.connected = true;
-        record.lastSeen[existingPlayer.id] = now;
-        record.version += 1;
-        record.updatedAt = now;
-        await saveRoom(store, roomCode, record);
-        sendJson(res, 200, {
-          ok: true,
-          joined: { roomCode, playerId: existingPlayer.id, reconnectToken: token },
-          version: record.version,
-          state: record.state,
-          events: [],
-          versionedEvents: [],
-        });
+      if (!existingPlayer) {
+        sendJson(res, 400, SESSION_EXPIRED_RESPONSE);
         return;
       }
+
+      existingPlayer.connected = true;
+      record.lastSeen[existingPlayer.id] = now;
+      record.version += 1;
+      record.updatedAt = now;
+      await saveRoom(store, roomCode, record);
+      sendJson(res, 200, {
+        ok: true,
+        joined: { roomCode, playerId: existingPlayer.id, reconnectToken: token },
+        version: record.version,
+        state: record.state,
+        events: [],
+        versionedEvents: [],
+      });
+      return;
     }
 
-    if (record.state.status !== 'lobby') {
-      sendJson(res, 400, { ok: false, error: 'Game has already started' });
+    if (record.state.status === 'finished') {
+      sendJson(res, 400, { ok: false, error: 'Game has already finished' });
       return;
     }
 
@@ -549,9 +559,7 @@ async function applyActionRequest(
     const piece = findAvailablePiece(record.state.players, msg.piece);
     const playerName = sanitizeName(msg.playerName, `Chef ${record.state.players.length + 1}`);
 
-    const player = createPlayer(playerId, playerName, piece, false);
-    player.cash = record.state.settings.startingCash;
-    record.state.players.push(player);
+    seatHumanPlayer(record.state, playerId, playerName, piece);
     record.reconnectTokens[reconnectToken] = playerId;
     record.lastSeen[playerId] = now;
     record.version += 1;
@@ -588,13 +596,17 @@ async function applyActionRequest(
   }
 
   if (record.reconnectTokens[reconnectToken] !== playerId) {
-    sendJson(res, 400, { ok: false, error: 'Invalid player session token' });
+    sendJson(res, 400, SESSION_EXPIRED_RESPONSE);
     return;
   }
 
   const player = record.state.players.find((p) => p.id === playerId);
   if (!player) {
-    sendJson(res, 400, { ok: false, error: 'Player not found in room' });
+    sendJson(res, 400, {
+      ok: false,
+      code: 'SESSION_EXPIRED',
+      error: 'Player not found in room',
+    });
     return;
   }
 

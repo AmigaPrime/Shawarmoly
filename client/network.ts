@@ -4,6 +4,9 @@ import type { ClientMessage, GameEvent, GameState, ServerMessage } from '../shar
 const SESSION_STORAGE_KEY = 'shawarmoly_session';
 const HEALTH_TIMEOUT_MS = 2500;
 const HTTP_POLL_INTERVAL_MS = 850;
+const HTTP_RESUME_TIMEOUT_MS = 10_000;
+
+type ResumeRequest = Extract<ClientMessage, { type: 'joinRoom' }> & { reconnectToken: string };
 
 export interface SavedSession {
   roomCode: string;
@@ -141,6 +144,37 @@ export class GameNetwork {
     }
   }
 
+  private getResumeRequest(): ResumeRequest | null {
+    if (this.queue.some((msg) => msg.type === 'createRoom' || msg.type === 'joinRoom')) {
+      return null;
+    }
+    const saved = this.getSavedSession();
+    if (!saved) return null;
+    const invitedRoom = new URLSearchParams(window.location.search)
+      .get('room')
+      ?.trim()
+      .toUpperCase();
+    if (invitedRoom && invitedRoom !== saved.roomCode) return null;
+    return {
+      type: 'joinRoom',
+      roomCode: saved.roomCode,
+      playerName: saved.playerName,
+      reconnectToken: saved.reconnectToken,
+    };
+  }
+
+  private expireRoom(message: string): void {
+    this.clearReconnectTimer();
+    this.clearSession();
+    this.stopHttpPolling();
+    this.httpRoomCode = null;
+    this.httpPlayerId = null;
+    this.httpReconnectToken = null;
+    this.httpVersion = 0;
+    this.queue = [];
+    (this.handlers.onRoomExpired ?? this.handlers.onError)(message);
+  }
+
   private connectWebSocket(): void {
     if (
       this.ws &&
@@ -153,33 +187,22 @@ export class GameNetwork {
     const wsUrl = `${protocol}//${window.location.host}/ws`;
     const socket = new WebSocket(wsUrl);
     this.ws = socket;
+    let awaitingResume = false;
 
     socket.addEventListener('open', () => {
       if (this.ws !== socket) return;
       this.mode = 'ws';
       this.connectedOnce = true;
       this.reconnectAttempts = 0;
-      this.handlers.onConnectionChange(true);
       this.startPing();
-
-      const hasPendingRoomAction = this.queue.some(
-        (m) => m.type === 'createRoom' || m.type === 'joinRoom',
-      );
-      if (!hasPendingRoomAction) {
-        const saved = this.getSavedSession();
-        if (saved && (this.activeInRoom || saved.reconnectToken)) {
-          socket.send(
-            JSON.stringify({
-              type: 'joinRoom',
-              roomCode: saved.roomCode,
-              playerName: saved.playerName,
-              reconnectToken: saved.reconnectToken,
-            } satisfies ClientMessage),
-          );
-        }
+      const resume = this.getResumeRequest();
+      if (resume) {
+        awaitingResume = true;
+        socket.send(JSON.stringify(resume));
+      } else {
+        this.handlers.onConnectionChange(true);
+        this.flushWsQueue();
       }
-
-      this.flushWsQueue();
     });
 
     socket.addEventListener('message', (event) => {
@@ -194,6 +217,8 @@ export class GameNetwork {
 
       switch (parsed.type) {
         case 'joined': {
+          awaitingResume = false;
+          this.handlers.onConnectionChange(true);
           this.activeInRoom = true;
           const me = parsed.state.players.find((p) => p.id === parsed.playerId);
           const resolvedName =
@@ -205,6 +230,7 @@ export class GameNetwork {
             reconnectToken: parsed.reconnectToken,
             state: parsed.state,
           });
+          this.flushWsQueue();
           break;
         }
         case 'state': {
@@ -212,8 +238,12 @@ export class GameNetwork {
           break;
         }
         case 'error': {
-          if (!this.activeInRoom && this.getSavedSession()) {
-            this.clearSession();
+          if (awaitingResume) {
+            awaitingResume = false;
+            if (parsed.code === 'ROOM_EXPIRED' || parsed.code === 'SESSION_EXPIRED') {
+              this.expireRoom(parsed.message);
+              break;
+            }
           }
           this.handlers.onError(parsed.message);
           break;
@@ -251,21 +281,11 @@ export class GameNetwork {
     this.mode = 'http';
     this.connectedOnce = true;
     this.reconnectAttempts = 0;
-    this.handlers.onConnectionChange(true);
-
-    const hasPendingRoomAction = this.queue.some(
-      (m) => m.type === 'createRoom' || m.type === 'joinRoom',
-    );
-    if (!hasPendingRoomAction && !this.activeInRoom) {
-      const saved = this.getSavedSession();
-      if (saved?.reconnectToken) {
-        this.queue.unshift({
-          type: 'joinRoom',
-          roomCode: saved.roomCode,
-          playerName: saved.playerName,
-          reconnectToken: saved.reconnectToken,
-        });
-      }
+    const resume = !this.activeInRoom && this.getResumeRequest();
+    if (resume) {
+      this.queue.unshift(resume);
+    } else {
+      this.handlers.onConnectionChange(true);
     }
 
     if (this.queue.length > 0) {
@@ -275,6 +295,7 @@ export class GameNetwork {
 
   send(msg: ClientMessage): void {
     if (msg.type === 'createRoom' || msg.type === 'joinRoom') {
+      this.clearReconnectTimer();
       this.lastPlayerName = msg.playerName;
     }
 
@@ -334,11 +355,15 @@ export class GameNetwork {
       while (this.queue.length > 0 && !this.manualDisconnect && this.mode === 'http') {
         const msg = this.queue.shift()!;
         if (msg.type === 'ping') continue;
+        const resuming = msg.type === 'joinRoom' && Boolean(msg.reconnectToken);
 
+        let res: Response;
+        let data: HttpActionResponse | null;
         try {
-          const res = await fetch('/api/action', {
+          res = await fetch('/api/action', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            signal: resuming ? AbortSignal.timeout(HTTP_RESUME_TIMEOUT_MS) : undefined,
             body: JSON.stringify({
               roomCode: this.httpRoomCode ?? undefined,
               playerId: this.httpPlayerId ?? undefined,
@@ -346,64 +371,67 @@ export class GameNetwork {
               message: msg,
             }),
           });
-          const data = (await res.json().catch(() => null)) as HttpActionResponse | null;
-
-          if (!res.ok || !data || data.ok === false) {
-            if (res.status === 404 || data?.code === 'ROOM_EXPIRED') {
-              this.stopHttpPolling();
-              this.clearSession();
-              this.httpRoomCode = null;
-              this.httpPlayerId = null;
-              this.httpReconnectToken = null;
-              this.httpVersion = 0;
-              const expiredMsg =
-                data?.error || 'Game room ended after a server update. Start a new kitchen!';
-              if (this.handlers.onRoomExpired) {
-                this.handlers.onRoomExpired(expiredMsg);
-              } else {
-                this.handlers.onError(expiredMsg);
-              }
-              continue;
-            }
-            if (!this.activeInRoom && this.getSavedSession()) {
-              this.clearSession();
-            }
-            this.handlers.onError(data?.error || `Server error (${res.status})`);
-            continue;
-          }
-
-          if (data.joined && data.state) {
-            this.activeInRoom = true;
-            this.httpRoomCode = data.joined.roomCode;
-            this.httpPlayerId = data.joined.playerId;
-            this.httpReconnectToken = data.joined.reconnectToken;
-            this.httpVersion = data.version ?? 0;
-
-            const me = data.state.players.find((p) => p.id === data.joined!.playerId);
-            const resolvedName =
-              me?.name || this.lastPlayerName || this.getSavedSession()?.playerName || 'Chef';
-            this.saveSession(data.joined.roomCode, resolvedName, data.joined.reconnectToken);
-            this.startHttpPolling();
-
-            this.handlers.onJoined({
-              roomCode: data.joined.roomCode,
-              playerId: data.joined.playerId,
-              reconnectToken: data.joined.reconnectToken,
-              state: data.state,
-            });
-          } else if (this.activeInRoom && data.state && !data.left) {
-            this.deliverHttpState(data);
-          }
+          data = (await res.json().catch(() => null)) as HttpActionResponse | null;
         } catch {
-          if (!this.activeInRoom && this.getSavedSession()) {
-            this.clearSession();
+          if (resuming) {
+            this.retryHttpResume(msg);
+            return;
           }
           this.handlers.onError('Network error communicating with server.');
+          continue;
+        }
+
+        if (!res.ok || !data || !data.ok) {
+          const roomGone = res.status === 404 || data?.code === 'ROOM_EXPIRED';
+          if (resuming && data?.code === 'SESSION_EXPIRED') {
+            this.expireRoom(data.error || 'Your saved seat is no longer available.');
+          } else if (roomGone && (resuming || this.activeInRoom)) {
+            this.expireRoom(data?.error || 'This kitchen room is no longer available.');
+          } else if (resuming && (!data || res.status >= 500 || res.status === 409)) {
+            this.retryHttpResume(msg);
+            return;
+          } else {
+            this.handlers.onError(data?.error || `Server error (${res.status})`);
+          }
+          continue;
+        }
+
+        if (data.joined && data.state) {
+          this.reconnectAttempts = 0;
+          this.handlers.onConnectionChange(true);
+          this.activeInRoom = true;
+          this.httpRoomCode = data.joined.roomCode;
+          this.httpPlayerId = data.joined.playerId;
+          this.httpReconnectToken = data.joined.reconnectToken;
+          this.httpVersion = data.version ?? 0;
+
+          const me = data.state.players.find((p) => p.id === data.joined!.playerId);
+          const resolvedName =
+            me?.name || this.lastPlayerName || this.getSavedSession()?.playerName || 'Chef';
+          this.saveSession(data.joined.roomCode, resolvedName, data.joined.reconnectToken);
+          this.startHttpPolling();
+
+          this.handlers.onJoined({
+            roomCode: data.joined.roomCode,
+            playerId: data.joined.playerId,
+            reconnectToken: data.joined.reconnectToken,
+            state: data.state,
+          });
+        } else if (this.activeInRoom && data.state && !data.left) {
+          this.deliverHttpState(data);
         }
       }
     } finally {
       this.flushingHttp = false;
     }
+  }
+
+  private retryHttpResume(msg: ClientMessage): void {
+    this.handlers.onConnectionChange(false);
+    this.scheduleReconnect(() => {
+      this.queue.unshift(msg);
+      void this.flushHttpQueue();
+    });
   }
 
   private startHttpPolling(): void {
@@ -478,19 +506,7 @@ export class GameNetwork {
 
       if (!res.ok || !data || data.ok === false) {
         if (res.status === 404 || data?.code === 'ROOM_EXPIRED') {
-          this.stopHttpPolling();
-          this.clearSession();
-          this.httpRoomCode = null;
-          this.httpPlayerId = null;
-          this.httpReconnectToken = null;
-          this.httpVersion = 0;
-          const expiredMsg =
-            data?.error || 'Game room ended after a server update. Start a new kitchen!';
-          if (this.handlers.onRoomExpired) {
-            this.handlers.onRoomExpired(expiredMsg);
-          } else {
-            this.handlers.onError(expiredMsg);
-          }
+          this.expireRoom(data?.error || 'This kitchen room is no longer available.');
         }
         return;
       }
@@ -580,14 +596,14 @@ export class GameNetwork {
     }
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(reconnect = () => this.connect()): void {
     this.clearReconnectTimer();
     const baseDelay = Math.min(1000 * 2 ** this.reconnectAttempts, 10000);
     const jitter = Math.floor(Math.random() * 250);
     this.reconnectAttempts += 1;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
-      this.connect();
+      reconnect();
     }, baseDelay + jitter);
   }
 

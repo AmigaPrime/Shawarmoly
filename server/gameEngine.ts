@@ -172,6 +172,19 @@ export function createPlayer(
   };
 }
 
+export function seatHumanPlayer(state: GameState, id: string, name: string, piece: PieceId): void {
+  const player = createPlayer(id, name, piece, false);
+  player.cash = state.settings.startingCash;
+  state.players.push(player);
+
+  if (state.status === 'playing') {
+    player.rerollTokens = state.settings.roguelikeMode ? STARTING_REROLL_TOKENS : 0;
+    state.turnOrder.push(id);
+    // Keep the same bidders and deadline for an auction already in progress.
+    state.auction?.passedPlayerIds.push(id);
+  }
+}
+
 export function getEffectivePrice(
   state: GameState,
   player: PlayerState,

@@ -244,7 +244,7 @@ export class LobbyView {
                   placeholder="AMBA"
                 />
                 <p style="margin: 10px 0 14px; font-size: 0.84rem; font-weight: 700; color: var(--espresso-soft);">
-                  Ask your host for the 4-letter code or paste an invite link with <code>?room=CODE</code>.
+                  Use the host's invite link or room code. You can join a game already in progress if there's an open seat.
                 </p>
                 <button type="button" id="btn-join-room" class="btn btn-saffron btn-lg" style="width: 100%;">
                   🛵 Join Kitchen Room
@@ -379,6 +379,7 @@ export class LobbyView {
   }
 
   private handleJoinSubmit(): void {
+    if (this.connecting) return;
     const name = (this.landingNameInput?.value ?? this.chefName).trim() || getDefaultChefName();
     const code = (this.landingCodeInput?.value ?? this.roomCodeInput).trim().toUpperCase();
     this.saveChefName(name);

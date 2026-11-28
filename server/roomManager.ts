@@ -39,6 +39,7 @@ import {
   resolveExpiredMinigame,
   respondTrade,
   rollDice,
+  seatHumanPlayer,
   sellUpgrade,
   startGame,
   submitMinigameScore,
@@ -120,7 +121,7 @@ export class RoomManager {
         }
         const room = this.rooms.get(meta.roomCode);
         if (!room) {
-          this.sendError(ws, 'Room no longer exists');
+          this.sendError(ws, 'Room no longer exists', 'ROOM_EXPIRED');
           return;
         }
         this.handleRoomMessage(room, meta.playerId, msg, ws);
@@ -218,53 +219,57 @@ export class RoomManager {
     }
     const room = this.rooms.get(code);
     if (!room) {
-      this.sendError(ws, `Room ${code} not found`);
+      this.sendError(ws, `Room ${code} not found`, 'ROOM_EXPIRED');
       return;
     }
 
-    if (msg.reconnectToken && room.reconnectTokens.has(msg.reconnectToken)) {
-      const existingId = room.reconnectTokens.get(msg.reconnectToken)!;
-      const existingPlayer = room.state.players.find((p) => p.id === existingId);
-      if (existingPlayer) {
-        const previousMeta = this.socketMeta.get(ws);
-        if (
-          previousMeta &&
-          (previousMeta.roomCode !== code || previousMeta.playerId !== existingId)
-        ) {
-          this.detachSocketFromCurrentRoom(ws);
-        }
-
-        const oldSocket = room.sockets.get(existingId);
-        if (oldSocket && oldSocket !== ws) {
-          this.socketMeta.delete(oldSocket);
-        }
-
-        existingPlayer.connected = true;
-        room.sockets.set(existingId, ws);
-        this.socketMeta.set(ws, { roomCode: code, playerId: existingId });
-        this.cancelCleanupTimer(room);
-
-        this.send(ws, {
-          type: 'joined',
-          roomCode: code,
-          playerId: existingId,
-          reconnectToken: msg.reconnectToken,
-          state: room.state,
-        });
-        this.broadcastState(room, [
-          {
-            type: 'toast',
-            playerId: existingId,
-            message: `${existingPlayer.name} reconnected!`,
-          },
-        ]);
-        this.scheduleTimers(room);
+    if (msg.reconnectToken !== undefined) {
+      const playerId = room.reconnectTokens.get(msg.reconnectToken);
+      const existingPlayer = room.state.players.find((p) => p.id === playerId);
+      if (!existingPlayer) {
+        this.sendError(ws, 'Invalid player session token', 'SESSION_EXPIRED');
         return;
       }
+
+      const existingId = existingPlayer.id;
+      const previousMeta = this.socketMeta.get(ws);
+      if (
+        previousMeta &&
+        (previousMeta.roomCode !== code || previousMeta.playerId !== existingId)
+      ) {
+        this.detachSocketFromCurrentRoom(ws);
+      }
+
+      const oldSocket = room.sockets.get(existingId);
+      if (oldSocket && oldSocket !== ws) {
+        this.socketMeta.delete(oldSocket);
+      }
+
+      existingPlayer.connected = true;
+      room.sockets.set(existingId, ws);
+      this.socketMeta.set(ws, { roomCode: code, playerId: existingId });
+      this.cancelCleanupTimer(room);
+
+      this.send(ws, {
+        type: 'joined',
+        roomCode: code,
+        playerId: existingId,
+        reconnectToken: msg.reconnectToken,
+        state: room.state,
+      });
+      this.broadcastState(room, [
+        {
+          type: 'toast',
+          playerId: existingId,
+          message: `${existingPlayer.name} reconnected!`,
+        },
+      ]);
+      this.scheduleTimers(room);
+      return;
     }
 
-    if (room.state.status !== 'lobby') {
-      this.sendError(ws, 'Game has already started');
+    if (room.state.status === 'finished') {
+      this.sendError(ws, 'Game has already finished');
       return;
     }
     if (room.state.players.length >= MAX_PLAYERS) {
@@ -288,9 +293,7 @@ export class RoomManager {
 
     const playerId = crypto.randomUUID();
     const reconnectToken = crypto.randomUUID();
-    const player = createPlayer(playerId, cleanName, piece, false);
-    player.cash = room.state.settings.startingCash;
-    room.state.players.push(player);
+    seatHumanPlayer(room.state, playerId, cleanName, piece);
 
     room.sockets.set(playerId, ws);
     room.reconnectTokens.set(reconnectToken, playerId);
@@ -809,8 +812,12 @@ export class RoomManager {
     }
   }
 
-  private sendError(ws: WebSocket, message: string): void {
-    this.send(ws, { type: 'error', message });
+  private sendError(
+    ws: WebSocket,
+    message: string,
+    code?: Extract<ServerMessage, { type: 'error' }>['code'],
+  ): void {
+    this.send(ws, { type: 'error', message, code });
   }
 
   private isValidPiece(piece?: PieceId): piece is PieceId {

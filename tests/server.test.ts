@@ -220,7 +220,6 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
     ninth.send({ type: 'joinRoom', roomCode, playerName: 'Late Chef', piece: 'chef-hat' });
     const ninthErr = await ninth.waitFor((m) => m.type === 'error');
     expect(ninthErr.type).toBe('error');
-    await ninth.close();
 
     // 4. Ready toggle
     clients[1]!.send({ type: 'setReady', ready: true });
@@ -239,6 +238,12 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
     if (startedMsg.type !== 'state') throw new Error('Expected state');
     let state: GameState = startedMsg.state;
     expect(state.turnOrder.length).toBe(8);
+    ninth.send({ type: 'joinRoom', roomCode, playerName: 'Late Chef' });
+    expect(await ninth.nextMessage()).toEqual({
+      type: 'error',
+      message: 'Room is full (maximum 8 players)',
+    });
+    await ninth.close();
 
     // 6. Active player chooses starting boon (or rerolls), rolls dice, buys or declines property
     const activeId = state.turnOrder[state.currentTurnIndex]!;
@@ -301,7 +306,108 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
     const rejoined = await reconnected.waitFor((m) => m.type === 'joined');
     if (rejoined.type !== 'joined') throw new Error('Expected joined on reconnect');
     expect(rejoined.playerId).toBe(playerIds[1]);
+    expect(rejoined.reconnectToken).toBe(reconnectTokens[1]);
+    expect(rejoined.state.turnOrder).toEqual(state.turnOrder);
     expect(rejoined.state.status).toBe('playing');
+  });
+
+  it('admits a late player without disturbing a live auction and resumes the active seat', async () => {
+    activeServer = await createShawarmolyServer({ port: 0 });
+    const { port, roomManager } = activeServer;
+    const host = await connectTestClient(port);
+    host.send({
+      type: 'createRoom',
+      playerName: 'Host',
+      settings: { startingCash: 2350, roguelikeMode: false, minigamesEnabled: false },
+    });
+    const created = await host.nextMessage();
+    if (created.type !== 'joined') throw new Error('Expected created room');
+    const { roomCode } = created;
+    const guest = await connectTestClient(port);
+    guest.send({ type: 'joinRoom', roomCode, playerName: 'Guest' });
+    const seatedGuest = await guest.nextMessage();
+    if (seatedGuest.type !== 'joined') throw new Error('Expected seated guest');
+
+    host.send({ type: 'startGame' });
+    await host.waitFor((m) => m.type === 'state' && m.state.status === 'playing');
+    const fixture = roomManager.getRoomState(roomCode)!;
+    fixture.currentTurnIndex = 1;
+    fixture.phase = 'awaitingBuyDecision';
+    fixture.pendingTileIndex = 1;
+    const [bidderId, activeId] = fixture.turnOrder;
+    const [active, activeSeat, bidder] =
+      activeId === created.playerId ? [host, created, guest] : [guest, seatedGuest, host];
+    active.send({ type: 'declineProperty' });
+    await bidder.waitFor((m) => m.type === 'state' && m.state.phase === 'auction');
+    bidder.send({ type: 'placeBid', amount: 50 });
+    const onBid = await bidder.waitFor(
+      (m) => m.type === 'state' && m.state.auction?.highestBid === 50,
+    );
+    if (onBid.type !== 'state' || !onBid.state.auction) throw new Error('Expected active auction');
+    const before = onBid.state;
+
+    const late = await connectTestClient(port);
+    late.send({ type: 'joinRoom', roomCode, playerName: 'Late', reconnectToken: '' });
+    expect(await late.nextMessage()).toMatchObject({ type: 'error', code: 'SESSION_EXPIRED' });
+    expect(roomManager.getRoomState(roomCode)?.players).toHaveLength(2);
+
+    late.send({ type: 'joinRoom', roomCode, playerName: 'Late', piece: 'chef-hat' });
+    const admitted = await late.nextMessage();
+    if (admitted.type !== 'joined') throw new Error('Expected late seat');
+    const newcomer = admitted.state.players.at(-1)!;
+    expect(newcomer).toMatchObject({
+      id: admitted.playerId,
+      name: 'Late',
+      position: 0,
+      cash: 2350,
+      rerollTokens: 0,
+    });
+    expect(new Set(admitted.state.players.map((player) => player.piece)).size).toBe(3);
+    expect(admitted.state).toEqual({
+      ...before,
+      players: [...before.players, newcomer],
+      turnOrder: [...before.turnOrder, newcomer.id],
+      auction: {
+        ...before.auction!,
+        passedPlayerIds: [...before.auction!.passedPlayerIds, newcomer.id],
+      },
+    });
+    late.send({ type: 'placeBid', amount: 60 });
+    expect(await late.waitFor((m) => m.type === 'error')).toMatchObject({
+      message: 'You have already passed in this auction',
+    });
+
+    await active.close();
+    await bidder.waitFor(
+      (m) => m.type === 'state' && m.state.players.some((p) => p.id === activeId && !p.connected),
+    );
+    const refreshed = await connectTestClient(port);
+    refreshed.send({
+      type: 'joinRoom',
+      roomCode,
+      playerName: 'Ignored name',
+      reconnectToken: activeSeat.reconnectToken,
+    });
+    expect(await refreshed.nextMessage()).toEqual({
+      ...activeSeat,
+      state: admitted.state,
+    });
+    refreshed.send({ type: 'passAuction' });
+    const settled = await bidder.waitFor((m) => m.type === 'state' && m.state.phase === 'postRoll');
+    if (settled.type !== 'state') throw new Error('Expected resolved auction');
+    expect(settled.state.properties[1]?.ownerId).toBe(bidderId);
+
+    refreshed.send({ type: 'endTurn' });
+    const lateTurn = await late.waitFor(
+      (m) => m.type === 'state' && m.state.turnOrder[m.state.currentTurnIndex] === newcomer.id,
+    );
+    expect(lateTurn).toMatchObject({ state: { phase: 'preRoll' } });
+    late.send({ type: 'rollDice' });
+    const roll = await late.waitFor((m) => m.type === 'state' && m.state.lastDice !== null);
+    expect(roll).toMatchObject({
+      type: 'state',
+      state: { lastDice: { total: expect.any(Number) } },
+    });
   });
 
   it('adds an AI Chef Bot in lobby and bot automatically takes turns after start', async () => {
@@ -537,7 +643,7 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
     rm.handleMessage(c1.ws, { type: 'joinRoom', roomCode: '', playerName: 'A' });
     expect(c1.lastErr()).toBeDefined();
     rm.handleMessage(c1.ws, { type: 'joinRoom', roomCode: 'NOPE', playerName: 'A' });
-    expect(c1.lastErr()).toBeDefined();
+    expect(c1.lastErr()).toMatchObject({ code: 'ROOM_EXPIRED' });
 
     // Create room 1 & room 2 to test detachSocketFromCurrentRoom when creating/joining another room
     rm.handleMessage(c1.ws, { type: 'createRoom', playerName: 'Temp' });
@@ -628,8 +734,7 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
     rm.handleMessage(c3.ws, { type: 'addBot', name: 'DebtBot' });
     rm.handleMessage(c3.ws, { type: 'startGame' });
 
-    // Join after start -> error; lobby-only messages during playing -> error; unsupported -> error
-    rm.handleMessage(extra.ws, { type: 'joinRoom', roomCode: code, playerName: 'Late' });
+    // Lobby-only messages during playing -> error; unsupported -> error
     rm.handleMessage(c3.ws, { type: 'selectPiece', piece: 'chef-hat' });
     rm.handleMessage(c3.ws, { type: 'setReady', ready: false });
     rm.handleMessage(c3.ws, { type: 'updateSettings', settings: {} });
@@ -754,8 +859,25 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
     const curWs = curId === fState.players[0]!.id ? f1.ws : f2.ws;
     rm.handleMessage(curWs, { type: 'declareBankruptcy' });
     expect(rm.getRoomState(fCode)?.status).toBe('finished');
+    const finishedGuest = f2.sent.find((m) => m.type === 'joined');
+    if (!finishedGuest) throw new Error('Expected finished room guest');
+    rm.handleMessage(extra.ws, { type: 'joinRoom', roomCode: fCode, playerName: 'Too late' });
+    expect(extra.lastErr()).toMatchObject({ message: 'Game has already finished' });
+    rm.handleMessage(extra.ws, {
+      type: 'joinRoom',
+      roomCode: fCode,
+      playerName: 'F2',
+      reconnectToken: finishedGuest.reconnectToken,
+    });
+    expect(extra.sent.at(-2)).toMatchObject({
+      type: 'joined',
+      playerId: finishedGuest.playerId,
+      reconnectToken: finishedGuest.reconnectToken,
+      state: { status: 'finished', winnerId: rm.getRoomState(fCode)?.winnerId },
+    });
+    expect(rm.getRoomState(fCode)?.players).toHaveLength(2);
     rm.handleDisconnect(f1.ws);
-    rm.handleDisconnect(f2.ws);
+    rm.handleDisconnect(extra.ws);
     expect(rm.getRoomState(fCode)).toBeUndefined();
 
     // Dispose ignores subsequent messages
@@ -863,6 +985,18 @@ describe('Shawarmoly Serverless HTTP API (Vercel Mode)', () => {
     expect(unchangedBody.ok).toBe(true);
     expect(unchangedBody.unchanged).toBe(true);
     expect(unchangedBody.version).toBe(startVersion);
+
+    const fullResume = await postAction({
+      message: {
+        type: 'joinRoom',
+        roomCode,
+        playerName: 'Host Chef',
+        reconnectToken: creds[0]!.reconnectToken,
+      },
+    });
+    expect(fullResume.status).toBe(200);
+    expect(fullResume.data.joined).toEqual({ roomCode, ...creds[0] });
+    expect(fullResume.data.state).toEqual(state);
 
     // 6. Active player chooses boon (with rerollBoons), rolls dice, buys/declines, and uses Fated Dash
     const activeId = state.turnOrder[state.currentTurnIndex]!;

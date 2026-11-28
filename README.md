@@ -11,6 +11,7 @@ An Overcooked-inspired, cartoony 3D Shawarma-themed Monopoly battle built with *
 - **8 Collectible Chef Tokens**: *Shani's Toque*, *HaTikva Spit*, *Mega Laffa*, *Amba Squeeze*, *Kadur Falafel*, *Wolt Scooter*, *Skhug Chili*, and *Mangal Tongs*.
 - **Real-Time Multiplayer & Serverless Fallback**: WebSocket rooms locally, with automatic HTTP `/api/*` fallback for Vercel serverless hosting.
 - **Phone-Friendly Table**: Play in portrait with a bottom action dock or rotate for a wide board with side controls. Tap tiles to inspect, drag to orbit, and use two fingers to pan and zoom.
+- **Drop-In Multiplayer**: Join an in-progress match through its room code or invite if a seat is free. New chefs start at GO and go after the existing turn order. Refresh the same browser tab to reclaim your seat and continue the match.
 
 ## Quickstart with `mise`
 

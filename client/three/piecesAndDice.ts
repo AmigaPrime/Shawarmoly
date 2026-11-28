@@ -474,10 +474,11 @@ export class PieceController {
   public syncPlayers(
     state: GameState,
     events?: GameEvent[],
-    options?: { startDelay?: number; onStepHop?: () => void },
+    options?: { startDelay?: number; onStepHop?: () => void; snap?: boolean },
   ): void {
     this.onStepHop = options?.onStepHop ?? null;
     const startDelay = options?.startDelay ?? 0;
+    const snap = options?.snap === true;
 
     const activeTurnPlayerId = state.turnOrder[state.currentTurnIndex] ?? null;
     this.activePlayerId = state.status === 'playing' ? activeTurnPlayerId : null;
@@ -495,14 +496,11 @@ export class PieceController {
       slotGroups.set(key, list);
     }
 
-    const jailedPlayerIds = new Set<string>();
-    const moveEventsByPlayer = new Map<string, GameEvent[]>();
-    if (events) {
+    let moveEventsByPlayer: Map<string, GameEvent[]> | undefined;
+    if (!snap && events) {
       for (const ev of events) {
-        if (ev.type === 'jailed' && ev.playerId) {
-          jailedPlayerIds.add(ev.playerId);
-        }
         if ((ev.type === 'playerMoved' || ev.type === 'jailed') && ev.playerId) {
+          moveEventsByPlayer ??= new Map();
           const list = moveEventsByPlayer.get(ev.playerId) ?? [];
           list.push(ev);
           moveEventsByPlayer.set(ev.playerId, list);
@@ -571,6 +569,22 @@ export class PieceController {
       entry.targetZ = slot.z;
       entry.targetYaw = slot.yaw;
 
+      if (snap) {
+        entry.logicalTile = p.position;
+        entry.inJail = p.inJail;
+        entry.hopQueue.length = 0;
+        entry.activeHop = null;
+        entry.hopDelayRemaining = 0;
+        entry.fadeAlpha = p.bankrupt ? 0 : 1;
+        entry.mesh.visible = !p.bankrupt;
+        entry.mesh.scale.setScalar(p.bankrupt ? 0.01 : 1);
+        entry.mesh.position.set(slot.x, TILE_TOP_Y, slot.z);
+        entry.mesh.rotation.y = slot.yaw;
+        entry.ringMesh.visible = !p.bankrupt && p.id === this.activePlayerId;
+        entry.ringMesh.position.set(slot.x, TILE_TOP_Y + 0.015, slot.z);
+        continue;
+      }
+
       if (p.bankrupt) {
         entry.hopQueue = [];
         entry.activeHop = null;
@@ -578,19 +592,15 @@ export class PieceController {
         continue;
       }
 
-      const playerMoveEvents = moveEventsByPlayer.get(p.id) ?? [];
+      const playerMoveEvents = moveEventsByPlayer?.get(p.id);
 
       // Trigger hopping animation if tile/jail changed or move events arrived
-      if (
-        playerMoveEvents.length > 0 ||
-        entry.logicalTile !== p.position ||
-        entry.inJail !== p.inJail
-      ) {
+      if (playerMoveEvents || entry.logicalTile !== p.position || entry.inJail !== p.inJail) {
         const prevTile = entry.logicalTile;
         entry.logicalTile = p.position;
         entry.inJail = p.inJail;
 
-        if (playerMoveEvents.length > 0) {
+        if (playerMoveEvents) {
           const queue: HopStep[] = [];
           let curX = entry.mesh.position.x;
           let curZ = entry.mesh.position.z;
@@ -653,8 +663,7 @@ export class PieceController {
           }
         } else {
           const isJailedJump =
-            jailedPlayerIds.has(p.id) ||
-            (p.inJail && p.position === JAIL_TILE_INDEX && prevTile !== JAIL_TILE_INDEX);
+            p.inJail && p.position === JAIL_TILE_INDEX && prevTile !== JAIL_TILE_INDEX;
 
           if (isJailedJump) {
             entry.hopQueue = [
@@ -854,32 +863,19 @@ interface SingleDieAnim {
  * Opposite faces sum to 7:
  * +X=3, -X=4, +Y=1, -Y=6, +Z=2, -Z=5.
  */
-function getQuaternionForTopFace(face: number, yaw: number): THREE.Quaternion {
-  const euler = new THREE.Euler(0, 0, 0, 'XYZ');
-  switch (face) {
-    case 1:
-      euler.set(0, 0, 0);
-      break;
-    case 2:
-      euler.set(-Math.PI / 2, 0, 0);
-      break;
-    case 3:
-      euler.set(0, 0, Math.PI / 2);
-      break;
-    case 4:
-      euler.set(0, 0, -Math.PI / 2);
-      break;
-    case 5:
-      euler.set(Math.PI / 2, 0, 0);
-      break;
-    default:
-      euler.set(Math.PI, 0, 0);
-      break;
-  }
+const diceFaceRotations = [
+  new THREE.Quaternion(),
+  new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2),
+  new THREE.Quaternion(0, 0, Math.SQRT1_2, Math.SQRT1_2),
+  new THREE.Quaternion(0, 0, -Math.SQRT1_2, Math.SQRT1_2),
+  new THREE.Quaternion(Math.SQRT1_2, 0, 0, Math.SQRT1_2),
+  new THREE.Quaternion(1, 0, 0, 0),
+] as const;
 
-  const qFace = new THREE.Quaternion().setFromEuler(euler);
-  const qYaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
-  return qYaw.multiply(qFace);
+function setQuaternionForTopFace(target: THREE.Quaternion, face: number, yaw: number): void {
+  target
+    .set(0, Math.sin(yaw / 2), 0, Math.cos(yaw / 2))
+    .multiply(diceFaceRotations[face - 1] ?? diceFaceRotations[5]);
 }
 
 export class DiceController {
@@ -903,22 +899,20 @@ export class DiceController {
     const mesh1 = new THREE.Mesh(this.geometry, this.materials);
     mesh1.castShadow = true;
     mesh1.receiveShadow = true;
-    mesh1.position.set(-0.42, DiceController.PLAZA_FLOOR_Y, 3.85);
     this.group.add(mesh1);
 
     const mesh2 = new THREE.Mesh(this.geometry, this.materials);
     mesh2.castShadow = true;
     mesh2.receiveShadow = true;
-    mesh2.position.set(1.02, DiceController.PLAZA_FLOOR_Y, 3.55);
     this.group.add(mesh2);
 
     this.dice = [
       {
         mesh: mesh1,
-        startPos: mesh1.position.clone(),
-        endPos: mesh1.position.clone(),
-        startQuat: mesh1.quaternion.clone(),
-        endQuat: getQuaternionForTopFace(1, 0.2),
+        startPos: new THREE.Vector3(),
+        endPos: new THREE.Vector3(),
+        startQuat: new THREE.Quaternion(),
+        endQuat: new THREE.Quaternion(),
         spinAxis: new THREE.Vector3(1, 0.6, 0.3).normalize(),
         spinTurns: 3,
         elapsed: 1,
@@ -927,10 +921,10 @@ export class DiceController {
       },
       {
         mesh: mesh2,
-        startPos: mesh2.position.clone(),
-        endPos: mesh2.position.clone(),
-        startQuat: mesh2.quaternion.clone(),
-        endQuat: getQuaternionForTopFace(6, -0.3),
+        startPos: new THREE.Vector3(),
+        endPos: new THREE.Vector3(),
+        startQuat: new THREE.Quaternion(),
+        endQuat: new THREE.Quaternion(),
         spinAxis: new THREE.Vector3(-0.5, 0.8, 0.7).normalize(),
         spinTurns: 3,
         elapsed: 1,
@@ -939,8 +933,19 @@ export class DiceController {
       },
     ];
 
-    mesh1.quaternion.copy(this.dice[0].endQuat);
-    mesh2.quaternion.copy(this.dice[1].endQuat);
+    this.setResult();
+  }
+
+  public setResult(die1 = 1, die2 = 6): void {
+    const first = this.dice[0];
+    first.rolling = false;
+    first.mesh.position.set(-0.42, DiceController.PLAZA_FLOOR_Y, 3.85);
+    setQuaternionForTopFace(first.mesh.quaternion, die1, 0.2);
+
+    const second = this.dice[1];
+    second.rolling = false;
+    second.mesh.position.set(1.02, DiceController.PLAZA_FLOOR_Y, 3.55);
+    setQuaternionForTopFace(second.mesh.quaternion, die2, -0.3);
   }
 
   public rollTo(die1: number, die2: number): void {
@@ -963,7 +968,7 @@ export class DiceController {
       d.startPos.set(targets[i].x + (i === 0 ? -1.4 : 1.4), 3.1, targets[i].z + 1.8);
       d.endPos.copy(targets[i]);
       d.startQuat.copy(d.mesh.quaternion);
-      d.endQuat.copy(getQuaternionForTopFace(values[i], (Math.random() - 0.5) * 1.1));
+      setQuaternionForTopFace(d.endQuat, values[i], (Math.random() - 0.5) * 1.1);
       d.spinAxis.set(Math.random() - 0.5, Math.random() + 0.3, Math.random() - 0.5).normalize();
       d.spinTurns = 2 + Math.floor(Math.random() * 2);
       d.elapsed = 0;
