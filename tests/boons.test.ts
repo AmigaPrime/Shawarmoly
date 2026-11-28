@@ -55,12 +55,12 @@ describe('Shawarmoly Roguelike Boons & Hafla Mutators Catalog', () => {
   it('creates BoonInstance with and without suffix, and rolls rarities deterministically & by heatLevel', () => {
     const noSuffix = createBoonInstance('rentBoost', 'rare');
     expect(noSuffix.id).toBe('rentBoost:rare');
-    expect(noSuffix.value).toBe(35);
+    expect(noSuffix.value).toBe(10);
     expect(noSuffix.godId).toBe('zohar');
 
     const withSuffix = createBoonInstance('skhugCrit', 'heroic', '2');
     expect(withSuffix.id).toBe('skhugCrit:heroic:2');
-    expect(withSuffix.value).toBe(55);
+    expect(withSuffix.value).toBe(20);
 
     expect(rollBoonRarity(1, () => 0)).toBe('heroic');
     expect(rollBoonRarity(1, () => 0.1)).toBe('epic');
@@ -107,8 +107,8 @@ describe('Shawarmoly Roguelike Boons & Hafla Mutators Catalog', () => {
       createBoonInstance('luckySeven', 'rare'),
     ];
 
-    expect(getBoonValue(boons, 'goBonus')).toBe(180);
-    expect(getBoonValue(boons, 'luckySeven')).toBe(120);
+    expect(getBoonValue(boons, 'goBonus')).toBe(40);
+    expect(getBoonValue(boons, 'luckySeven')).toBe(14);
     expect(getBoonValue(boons, 'skhugCrit')).toBe(0);
 
     expect(hasBoon(boons, 'luckySeven')).toBe(true);

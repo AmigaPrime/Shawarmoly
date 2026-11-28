@@ -284,6 +284,7 @@ export interface DebtState {
   amountOwed: number;
   creditorId: string | null;
   reason: string;
+  isTax?: boolean;
 }
 
 export type RoomStatus = 'lobby' | 'playing' | 'finished';
@@ -297,6 +298,8 @@ export interface GameState {
   turnOrder: string[];
   currentTurnIndex: number;
   turnNumber: number;
+  roundNumber: number;
+  matchEndsAt: number | null;
   phase: TurnPhase;
   properties: Record<number, PropertyState>;
   lastDice: DiceResult | null;
@@ -307,6 +310,8 @@ export interface GameState {
   debt: DebtState | null;
   freeParkingPot: number;
   winnerId: string | null;
+  finishReason: 'lastChef' | 'roundLimit' | 'deadline' | null;
+  finalStandings: { playerId: string; netWorth: number }[] | null;
   logs: LogEntry[];
   heatLevel: number;
   activeMutator: HaflaMutator | null;

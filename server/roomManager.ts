@@ -36,6 +36,7 @@ import {
   rerollBoons,
   rerollDice,
   resolveExpiredAuction,
+  resolveExpiredMatch,
   resolveExpiredMinigame,
   respondTrade,
   rollDice,
@@ -55,6 +56,7 @@ interface Room {
   sockets: Map<string, WebSocket>;
   reconnectTokens: Map<string, string>;
   playerTokens: Map<string, string>;
+  matchTimer: ReturnType<typeof setTimeout> | null;
   auctionTimer: ReturnType<typeof setTimeout> | null;
   minigameTimer: ReturnType<typeof setTimeout> | null;
   botTimer: ReturnType<typeof setTimeout> | null;
@@ -193,6 +195,7 @@ export class RoomManager {
       sockets: new Map([[playerId, ws]]),
       reconnectTokens: new Map([[reconnectToken, playerId]]),
       playerTokens: new Map([[playerId, reconnectToken]]),
+      matchTimer: null,
       auctionTimer: null,
       minigameTimer: null,
       botTimer: null,
@@ -246,6 +249,7 @@ export class RoomManager {
       }
 
       existingPlayer.connected = true;
+      this.finishExpiredMatch(room, Date.now());
       room.sockets.set(existingId, ws);
       this.socketMeta.set(ws, { roomCode: code, playerId: existingId });
       this.cancelCleanupTimer(room);
@@ -268,6 +272,7 @@ export class RoomManager {
       return;
     }
 
+    this.finishExpiredMatch(room, Date.now());
     if (room.state.status === 'finished') {
       this.sendError(ws, 'Game has already finished');
       return;
@@ -384,6 +389,9 @@ export class RoomManager {
   }
 
   private handleRoomMessage(room: Room, playerId: string, msg: ClientMessage, ws: WebSocket): void {
+    const now = Date.now();
+    if (this.finishExpiredMatch(room, now)) return;
+
     switch (msg.type) {
       case 'selectPiece': {
         if (room.state.status !== 'lobby') {
@@ -513,7 +521,7 @@ export class RoomManager {
       }
 
       default: {
-        const result = this.applyEngineAction(room.state, playerId, msg);
+        const result = this.applyEngineAction(room.state, playerId, msg, now);
         if (!result) {
           this.sendError(ws, `Unsupported message type: ${msg.type}`);
           return;
@@ -533,24 +541,25 @@ export class RoomManager {
     state: GameState,
     playerId: string,
     msg: ClientMessage,
+    now: number,
   ): EngineResult | null {
     switch (msg.type) {
       case 'startGame':
-        return startGame(state, playerId);
+        return startGame(state, playerId, undefined, now);
       case 'rollDice':
-        return rollDice(state, playerId);
+        return rollDice(state, playerId, undefined, undefined, undefined, now);
       case 'buyProperty':
         return buyProperty(state, playerId);
       case 'declineProperty':
         return declineProperty(
           state,
           playerId,
-          Date.now() - (AUCTION_DURATION_MS - this.auctionDurationMs),
+          now - (AUCTION_DURATION_MS - this.auctionDurationMs),
         );
       case 'placeBid':
-        return placeBid(state, playerId, msg.amount);
+        return placeBid(state, playerId, msg.amount, now);
       case 'passAuction':
-        return passAuction(state, playerId);
+        return passAuction(state, playerId, now);
       case 'endTurn':
         return endTurn(state, playerId);
       case 'buildUpgrade':
@@ -580,16 +589,46 @@ export class RoomManager {
       case 'rerollDice':
         return rerollDice(state, playerId);
       case 'submitMinigameScore':
-        return submitMinigameScore(state, playerId, msg.minigameId, msg.score);
+        return submitMinigameScore(state, playerId, msg.minigameId, msg.score, now);
       default:
         return null;
     }
   }
 
+  private finishExpiredMatch(room: Room, now: number): boolean {
+    const result = resolveExpiredMatch(room.state, now);
+    if (!result) return false;
+    room.state = result.state;
+    this.scheduleTimers(room);
+    this.broadcastState(room, result.events);
+    return true;
+  }
+
   private scheduleTimers(room: Room): void {
+    this.scheduleMatchTimer(room);
     this.scheduleAuctionTimer(room);
     this.scheduleMinigameTimer(room);
     this.scheduleBotTimer(room);
+  }
+
+  private scheduleMatchTimer(room: Room): void {
+    const deadline = room.state.matchEndsAt;
+    if (room.state.status !== 'playing' || deadline === null) {
+      this.cancelMatchTimer(room);
+      return;
+    }
+    if (room.matchTimer !== null) return;
+
+    room.matchTimer = setTimeout(
+      () => {
+        room.matchTimer = null;
+        if (this.disposed || this.rooms.get(room.code) !== room) return;
+        const now = Date.now();
+        // If the wall clock moved backward, wait out the remaining time on the same deadline.
+        if (!this.finishExpiredMatch(room, now)) this.scheduleMatchTimer(room);
+      },
+      Math.max(0, deadline - Date.now()),
+    );
   }
 
   private scheduleMinigameTimer(room: Room): void {
@@ -616,8 +655,10 @@ export class RoomManager {
 
     room.minigameTimer = setTimeout(() => {
       room.minigameTimer = null;
-      if (this.disposed || !this.rooms.has(room.code)) return;
-      const result = resolveExpiredMinigame(room.state, Date.now());
+      if (this.disposed || this.rooms.get(room.code) !== room) return;
+      const now = Date.now();
+      if (this.finishExpiredMatch(room, now)) return;
+      const result = resolveExpiredMinigame(room.state, now);
       if (!result.error) {
         room.state = result.state;
         this.broadcastState(room, result.events);
@@ -643,8 +684,10 @@ export class RoomManager {
     const delay = Math.max(0, room.state.auction.endsAt - Date.now()) + 25;
     room.auctionTimer = setTimeout(() => {
       room.auctionTimer = null;
-      if (this.disposed || !this.rooms.has(room.code)) return;
-      const result = resolveExpiredAuction(room.state, Date.now());
+      if (this.disposed || this.rooms.get(room.code) !== room) return;
+      const now = Date.now();
+      if (this.finishExpiredMatch(room, now)) return;
+      const result = resolveExpiredAuction(room.state, now);
       if (!result.error) {
         room.state = result.state;
         this.broadcastState(room, result.events);
@@ -730,7 +773,9 @@ export class RoomManager {
 
     room.botTimer = setTimeout(() => {
       room.botTimer = null;
-      if (this.disposed || !this.rooms.has(room.code)) return;
+      if (this.disposed || this.rooms.get(room.code) !== room) return;
+      const now = Date.now();
+      if (this.finishExpiredMatch(room, now)) return;
 
       const freshCandidate = this.findNextActingBot(room.state);
       if (!freshCandidate) return;
@@ -739,6 +784,7 @@ export class RoomManager {
         room.state,
         freshCandidate.botId,
         freshCandidate.action,
+        now,
       );
       if (result && !result.error) {
         room.state = result.state;
@@ -776,7 +822,15 @@ export class RoomManager {
     }
   }
 
+  private cancelMatchTimer(room: Room): void {
+    if (room.matchTimer !== null) {
+      clearTimeout(room.matchTimer);
+      room.matchTimer = null;
+    }
+  }
+
   private clearRoomTimers(room: Room): void {
+    this.cancelMatchTimer(room);
     if (room.auctionTimer) {
       clearTimeout(room.auctionTimer);
       room.auctionTimer = null;

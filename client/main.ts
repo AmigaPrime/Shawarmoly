@@ -288,7 +288,7 @@ function bootstrap(): void {
         }
         case 'gameWon': {
           sound.playFanfare();
-          hud.showToast(`${nameOf(ev.playerId)} is the Shawarma Empire Tycoon!`, 'win');
+          hud.showToast(ev.message ?? 'The kitchen is closed!', 'win');
           break;
         }
         case 'boonOffered': {

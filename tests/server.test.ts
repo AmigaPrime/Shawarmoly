@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it, spyOn } from 'bun:test';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import type { WebSocket as ServerWebSocket } from 'ws';
 import { handleApiRequest } from '../server/httpApi';
 import { createShawarmolyServer } from '../server/index';
 import { RoomManager } from '../server/roomManager';
@@ -1133,33 +1134,29 @@ describe('Shawarmoly Serverless HTTP API (Vercel Mode)', () => {
   });
 });
 
-describe('Shawarmoly Mini-Game Showdowns over WebSocket RoomManager', () => {
-  const makeFakeWs = () => {
-    const sent: ServerMessage[] = [];
-    const ws = {
-      readyState: 1,
-      OPEN: 1,
-      send: (data: string) => {
-        sent.push(JSON.parse(data) as ServerMessage);
-      },
-    } as unknown as import('ws').WebSocket;
-    return {
-      ws,
-      sent,
-      lastErr: () => [...sent].reverse().find((m) => m.type === 'error'),
-      joined: () =>
-        [...sent].reverse().find((m) => m.type === 'joined') as Extract<
-          ServerMessage,
-          { type: 'joined' }
-        >,
-    };
+function makeFakeWs() {
+  const sent: ServerMessage[] = [];
+  const ws = {
+    readyState: 1,
+    OPEN: 1,
+    send: (data: string) => {
+      sent.push(JSON.parse(data) as ServerMessage);
+    },
+  } as unknown as ServerWebSocket;
+  return {
+    ws,
+    sent,
+    lastErr: () => [...sent].reverse().find((m) => m.type === 'error'),
+    joined: () =>
+      [...sent].reverse().find((m) => m.type === 'joined') as Extract<
+        ServerMessage,
+        { type: 'joined' }
+      >,
   };
+}
 
-  const makeMinigame = (
-    challengerId: string,
-    opponentId: string,
-    endsAt: number,
-  ): MinigameState => ({
+function makeMinigame(challengerId: string, opponentId: string, endsAt: number): MinigameState {
+  return {
     id: 'mg-test-1',
     gameId: 'spit-carve',
     tileIndex: 3,
@@ -1171,8 +1168,190 @@ describe('Shawarmoly Mini-Game Showdowns over WebSocket RoomManager', () => {
     endsAt,
     scores: {},
     movement: { steps: 0, diceTotal: 3, lapsBefore: 0, collectGo: true, stealOnPass: true },
+  };
+}
+
+describe('WebSocket match closing deadline', () => {
+  const matchLengthMs = 60 * 60 * 1000;
+  const startRoom = (rm: RoomManager, addBot = false) => {
+    const host = makeFakeWs();
+    const guest = makeFakeWs();
+    rm.handleMessage(host.ws, {
+      type: 'createRoom',
+      playerName: 'Host',
+      settings: { roguelikeMode: false },
+    });
+    const { roomCode } = host.joined();
+    rm.handleMessage(guest.ws, { type: 'joinRoom', roomCode, playerName: 'Guest' });
+    if (addBot) rm.handleMessage(host.ws, { type: 'addBot' });
+    rm.handleMessage(host.ws, { type: 'startGame' });
+    const state = rm.getRoomState(roomCode)!;
+    return { host, guest, roomCode, state, deadline: state.matchEndsAt! };
+  };
+  const winEvents = (messages: ServerMessage[]) =>
+    messages.flatMap((msg) =>
+      msg.type === 'state' ? (msg.events?.filter((e) => e.type === 'gameWon') ?? []) : [],
+    );
+
+  it('closes a stalled room on its original timer, only once', () => {
+    const rm = new RoomManager();
+    let now = Date.now();
+    const clock = spyOn(Date, 'now').mockImplementation(() => now);
+    const timers = spyOn(globalThis, 'setTimeout');
+    try {
+      const { host, guest, roomCode, deadline } = startRoom(rm);
+      expect(deadline).toBe(now + matchLengthMs);
+      const resume = {
+        type: 'joinRoom',
+        roomCode,
+        playerName: 'Guest',
+        reconnectToken: guest.joined().reconnectToken,
+      } as const;
+      now = deadline - 100;
+      rm.handleMessage(guest.ws, resume);
+      expect(timers.mock.calls.map(([, delay]) => delay)).toEqual([matchLengthMs]);
+
+      // Run the elapsed timer with the wall clock still just before closing.
+      now = deadline - 1;
+      clearTimeout(timers.mock.results[0]!.value as ReturnType<typeof setTimeout>);
+      timers.mock.calls[0]![0]();
+      expect(rm.getRoomState(roomCode)?.status).toBe('playing');
+      expect(timers.mock.calls.map(([, delay]) => delay)).toEqual([matchLengthMs, 1]);
+
+      // No player messages arrive before the timer closes the match.
+      now = deadline;
+      clearTimeout(timers.mock.results[1]!.value as ReturnType<typeof setTimeout>);
+      timers.mock.calls[1]![0]();
+      const finished = rm.getRoomState(roomCode)!;
+      expect(finished.status).toBe('finished');
+      expect(finished.finishReason).toBe('deadline');
+      expect(winEvents(host.sent)).toHaveLength(1);
+      rm.handleMessage(guest.ws, resume);
+      expect(guest.joined().state).toEqual(finished);
+      expect(winEvents(host.sent)).toHaveLength(1);
+      expect(timers.mock.calls).toHaveLength(2);
+    } finally {
+      rm.dispose();
+      timers.mockRestore();
+      clock.mockRestore();
+    }
   });
 
+  it.each(['move', 'fresh join', 'saved join', 'auction', 'minigame', 'bot'] as const)(
+    'closes before a pending %s can continue gameplay',
+    (entry) => {
+      const rm = new RoomManager();
+      let now = Date.now();
+      const clock = spyOn(Date, 'now').mockImplementation(() => now);
+      const timers = spyOn(globalThis, 'setTimeout');
+      try {
+        const { host, guest, roomCode, state, deadline } = startRoom(rm, entry === 'bot');
+        const visitor = makeFakeWs();
+        const guestSeat = guest.joined();
+        const join = { type: 'joinRoom', roomCode, playerName: 'Guest' } as const;
+        const activeSocket =
+          state.turnOrder[state.currentTurnIndex] === host.joined().playerId ? host.ws : guest.ws;
+
+        if (entry === 'auction' || entry === 'minigame' || entry === 'bot') {
+          if (entry === 'auction') {
+            state.phase = 'auction';
+            state.pendingTileIndex = 1;
+            state.auction = {
+              tileIndex: 1,
+              highestBid: 50,
+              highestBidderId: guestSeat.playerId,
+              passedPlayerIds: [],
+              endsAt: deadline - 1,
+            };
+          } else if (entry === 'minigame') {
+            state.phase = 'minigame';
+            state.minigame = makeMinigame(host.joined().playerId, guestSeat.playerId, now - 60_000);
+          } else {
+            const bot = state.players.find((player) => player.isBot)!;
+            state.currentTurnIndex = state.turnOrder.indexOf(bot.id);
+          }
+          rm.handleMessage(guest.ws, { ...join, reconnectToken: guestSeat.reconnectToken });
+          const index = timers.mock.calls.length - 1;
+          expect(timers.mock.calls[index]![1]).not.toBe(matchLengthMs);
+          now = deadline;
+          clearTimeout(timers.mock.results[index]!.value as ReturnType<typeof setTimeout>);
+          timers.mock.calls[index]![0]();
+        } else {
+          now = deadline;
+          if (entry === 'move') {
+            rm.handleMessage(activeSocket, { type: 'rollDice' });
+          } else if (entry === 'fresh join') {
+            rm.handleMessage(visitor.ws, join);
+            expect(visitor.lastErr()).toMatchObject({ message: 'Game has already finished' });
+          } else {
+            rm.handleMessage(visitor.ws, { ...join, reconnectToken: 'invalid' });
+            expect(visitor.lastErr()).toMatchObject({ code: 'SESSION_EXPIRED' });
+            expect(rm.getRoomState(roomCode)?.status).toBe('playing');
+            rm.handleMessage(visitor.ws, { ...join, reconnectToken: guestSeat.reconnectToken });
+            expect(visitor.joined()).toMatchObject({
+              playerId: guestSeat.playerId,
+              state: { status: 'finished' },
+            });
+          }
+        }
+        const finished = rm.getRoomState(roomCode)!;
+        expect(finished.finishReason).toBe('deadline');
+        expect(finished.players).toHaveLength(state.players.length);
+        expect(finished.properties[1]?.ownerId).toBeNull();
+        expect(finished.lastMinigameResult).toBeNull();
+        expect(finished.lastDice).toBeNull();
+        expect(winEvents(host.sent)).toHaveLength(1);
+      } finally {
+        rm.dispose();
+        timers.mockRestore();
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it.each(['early bankruptcy', 'empty-room cleanup', 'manager disposal'] as const)(
+    'cancels the deadline timer on %s',
+    (entry) => {
+      const rm = new RoomManager({ emptyRoomGraceMs: 50 });
+      const clock = spyOn(Date, 'now').mockReturnValue(Date.now());
+      const timers = spyOn(globalThis, 'setTimeout');
+      const cancel = spyOn(globalThis, 'clearTimeout');
+      try {
+        const { host, guest, roomCode, state } = startRoom(rm);
+        const deadlineTimer = timers.mock.results[0]!.value;
+        expect(timers.mock.calls[0]![1]).toBe(matchLengthMs);
+        if (entry === 'early bankruptcy') {
+          const activeSocket =
+            state.turnOrder[state.currentTurnIndex] === host.joined().playerId ? host.ws : guest.ws;
+          rm.handleMessage(activeSocket, { type: 'declareBankruptcy' });
+          expect(rm.getRoomState(roomCode)?.status).toBe('finished');
+          expect(winEvents(host.sent)).toHaveLength(1);
+        } else if (entry === 'empty-room cleanup') {
+          rm.handleDisconnect(host.ws);
+          rm.handleDisconnect(guest.ws);
+          expect(timers.mock.calls[1]![1]).toBe(50);
+          clearTimeout(timers.mock.results[1]!.value as ReturnType<typeof setTimeout>);
+          timers.mock.calls[1]![0]();
+          expect(rm.getRoomState(roomCode)).toBeUndefined();
+        } else {
+          rm.dispose();
+          expect(rm.getRoomState(roomCode)).toBeUndefined();
+        }
+        expect(cancel).toHaveBeenCalledWith(deadlineTimer);
+        clock.mockReturnValue(state.matchEndsAt!);
+        timers.mock.calls[0]![0]();
+        expect(winEvents(host.sent)).toHaveLength(entry === 'early bankruptcy' ? 1 : 0);
+      } finally {
+        rm.dispose();
+        cancel.mockRestore();
+        timers.mockRestore();
+        clock.mockRestore();
+      }
+    },
+  );
+});
+
+describe('Shawarmoly Mini-Game Showdowns over WebSocket RoomManager', () => {
   it('toggles minigamesEnabled, accepts score submissions, and resolves timed-out human duels via timer', async () => {
     const rm = new RoomManager({ botDelayMs: 20, emptyRoomGraceMs: 500, auctionDurationMs: 25 });
     const c1 = makeFakeWs();

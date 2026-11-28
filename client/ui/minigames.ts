@@ -1,4 +1,4 @@
-import { CURRENCY_SYMBOL, MINIGAME_TIE_BONUS, PIECE_CATALOG } from '../../shared/constants';
+import { CURRENCY_SYMBOL, PIECE_CATALOG } from '../../shared/constants';
 import { getMinigameDefinition } from '../../shared/minigames';
 import type {
   GameState,
@@ -12,6 +12,8 @@ export interface MinigameArenaCallbacks {
   onSubmitScore(minigameId: string, score: number): void;
   onTick?: () => void;
 }
+
+const INTRO_DURATION_MS = 4000;
 
 interface ToppingDef {
   key: number;
@@ -94,7 +96,7 @@ export function renderMinigameResultModal(
   const isTie = result.winnerId === null;
 
   const bannerHeadline = isTie
-    ? `🤝 TIE GAME! +${CURRENCY_SYMBOL}${MINIGAME_TIE_BONUS} EACH!`
+    ? '🤝 TIE GAME! NO STAKES EXCHANGED.'
     : `👑 ${escapeHtml(winner?.name ?? 'Champion')} WINS +${CURRENCY_SYMBOL}${result.stake}!`;
 
   root.innerHTML = `
@@ -259,7 +261,7 @@ export class MinigameArena {
         <div class="mg-spectator-card">
           <div class="mg-spectator-header">
             <span class="mg-spectator-badge">⚔️ LIVE SHOWDOWN</span>
-            <span class="mg-stake-pill">🏆 ${CURRENCY_SYMBOL}${mg.stake}</span>
+            <span class="mg-stake-pill">🏆 Up to ${CURRENCY_SYMBOL}${mg.stake}</span>
             <span class="mg-spectator-timer" id="mg-spec-timer">--s</span>
           </div>
           <div class="mg-spectator-title">
@@ -318,11 +320,23 @@ export class MinigameArena {
   }
 
   // =========================================================================
-  // VS Intro (1.8s)
+  // VS Intro
   // =========================================================================
 
   private startVsIntro(state: GameState, mg: MinigameState, playerId: string): void {
     const def = getMinigameDefinition(mg.gameId);
+    // A late mount can shorten or skip the intro, but never borrow play time.
+    const startAt = Math.min(Date.now() + INTRO_DURATION_MS, mg.endsAt - def.durationMs);
+    const startGame = () => {
+      if (this.activeMinigameId !== mg.id || this.submitted) return;
+      this.mode = 'playing';
+      this.launchMiniGame(state, mg, def, playerId);
+    };
+    if (startAt <= Date.now()) {
+      startGame();
+      return;
+    }
+
     const challenger = state.players.find((p) => p.id === mg.challengerId) ?? null;
     const opponent = state.players.find((p) => p.id === mg.opponentId) ?? null;
 
@@ -330,7 +344,7 @@ export class MinigameArena {
       <div class="modal-backdrop mg-backdrop">
         <div class="modal-card mg-arena-card mg-intro-card" style="--mg-accent: ${def.accentColor};">
           <div class="mg-intro-kicker">⚔️ SHAWARMA SHOWDOWN!</div>
-          <div class="mg-stake-pill mg-stake-pill-lg">🏆 Prize: ${CURRENCY_SYMBOL}${mg.stake}</div>
+          <div class="mg-stake-pill mg-stake-pill-lg">🏆 Loser pays up to ${CURRENCY_SYMBOL}${mg.stake}</div>
 
           <div class="mg-vs-split">
             <div class="mg-vs-fighter ${mg.challengerId === playerId ? 'is-me' : ''}">
@@ -355,35 +369,30 @@ export class MinigameArena {
             <div class="mg-intro-controls">${escapeHtml(def.instructions)}</div>
           </div>
 
-          <div class="mg-countdown-text" id="mg-intro-countdown">3</div>
+          <div class="mg-countdown-text" id="mg-intro-countdown"></div>
         </div>
       </div>
     `;
 
     const cdEl = this.root.querySelector<HTMLElement>('#mg-intro-countdown');
-    const steps: Array<[number, string]> = [
-      [500, '2'],
-      [1000, '1'],
-      [1450, 'YALLA!'],
-    ];
-    for (const [delay, label] of steps) {
-      const tid = window.setTimeout(() => {
-        if (cdEl) {
-          cdEl.textContent = label;
-          cdEl.classList.remove('is-pop');
-          void cdEl.offsetWidth;
-          cdEl.classList.add('is-pop');
-        }
-      }, delay);
-      this.timers.push(tid);
-    }
+    const updateCountdown = () => {
+      const remaining = startAt - Date.now();
+      if (remaining <= 0) {
+        startGame();
+        return;
+      }
 
-    const startTid = window.setTimeout(() => {
-      if (this.activeMinigameId !== mg.id || this.submitted) return;
-      this.mode = 'playing';
-      this.launchMiniGame(state, mg, def, playerId);
-    }, 1800);
-    this.timers.push(startTid);
+      const seconds = Math.ceil(remaining / 1000);
+      const label = seconds > 3 ? 'GET READY' : String(seconds);
+      if (cdEl && cdEl.textContent !== label) {
+        cdEl.textContent = label;
+        cdEl.classList.remove('is-pop');
+        void cdEl.offsetWidth;
+        cdEl.classList.add('is-pop');
+      }
+      this.timers.push(window.setTimeout(updateCountdown, remaining - (seconds - 1) * 1000));
+    };
+    updateCountdown();
   }
 
   // =========================================================================
@@ -447,7 +456,7 @@ export class MinigameArena {
         <div class="modal-card mg-arena-card mg-waiting-card" style="--mg-accent: ${def.accentColor};">
           <div class="mg-arena-header">
             <span class="mg-game-pill">${def.emoji} ${escapeHtml(def.name)}</span>
-            <span class="mg-stake-pill">🏆 ${CURRENCY_SYMBOL}${mg.stake}</span>
+            <span class="mg-stake-pill">🏆 Up to ${CURRENCY_SYMBOL}${mg.stake}</span>
           </div>
           <div class="mg-waiting-score-box">
             <div class="mg-waiting-check">✅</div>
@@ -509,14 +518,14 @@ export class MinigameArena {
           </div>
 
           <div class="mg-spit-stage" id="mg-spit-stage">
-            <div class="mg-spit-combo" id="mg-spit-combo"></div>
+            <div class="mg-spit-combo" id="mg-spit-combo">Tap fast · Skip red</div>
             <div class="mg-spit-cone" id="mg-spit-cone">
               <div class="mg-spit-skewer"></div>
               <div class="mg-spit-meat"></div>
               <div class="mg-spit-top-onion">🧅🍅</div>
             </div>
             <div class="mg-burnt-banner is-hidden" id="mg-burnt-banner">
-              🔥 BURNT! DON'T SLICE!
+              🔥 BURNT! DON'T SLICE (−2)
             </div>
             <div class="mg-particles-layer" id="mg-particles-layer"></div>
           </div>
@@ -580,7 +589,7 @@ export class MinigameArena {
 
       if (scoreEl) scoreEl.textContent = `🥩 ${score} pts`;
       if (comboEl) {
-        comboEl.textContent = combo >= 3 ? `🔥 ${combo}x COMBO!` : '';
+        comboEl.textContent = combo >= 3 ? `🔥 ${combo}x COMBO!` : 'Tap fast · Skip red';
       }
     };
 
@@ -655,8 +664,8 @@ export class MinigameArena {
 
           <div class="mg-laffa-order-box" id="mg-laffa-order-box">
             <div class="mg-laffa-ticket-head">
-              <span>🧾 CUSTOMER ORDER #<span id="mg-order-num">1</span></span>
-              <span class="mg-laffa-feedback" id="mg-laffa-feedback"></span>
+              <span>🧾 MATCH ORDER #<span id="mg-order-num">1</span></span>
+              <span class="mg-laffa-feedback" id="mg-laffa-feedback">In order · +10 / −2</span>
             </div>
             <div class="mg-laffa-slots" id="mg-laffa-slots"></div>
           </div>
@@ -825,7 +834,7 @@ export class MinigameArena {
               <div class="mg-amba-needle" id="mg-amba-needle"></div>
             </div>
 
-            <div class="mg-amba-verdict" id="mg-amba-verdict">Line up the golden squeeze!</div>
+            <div class="mg-amba-verdict" id="mg-amba-verdict">Stop in the green center!</div>
           </div>
 
           <button type="button" class="btn btn-gold btn-lg mg-spit-btn" id="mg-pour-stop-btn">
@@ -916,7 +925,7 @@ export class MinigameArena {
         phaseStart = performance.now();
         applyZone(roundIdx);
         if (verdictEl) {
-          verdictEl.textContent = `Pita ${roundIdx + 1} — Faster squeeze!`;
+          verdictEl.textContent = `Pita ${roundIdx + 1} — Aim for green!`;
         }
       }, 520);
       this.timers.push(tid);
@@ -1018,7 +1027,7 @@ export class MinigameArena {
             <span>🥜 Bamba +5</span>
             <span>🥙 Golden Pita +12</span>
             <span>📋 Audit -10</span>
-            <span class="mg-bamba-hint">Mouse / Touch / ← → / A D</span>
+            <span class="mg-bamba-hint">Drag / ← → / A D</span>
           </div>
         </div>
       </div>

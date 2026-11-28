@@ -452,15 +452,15 @@ export const CHANCE_CARDS: readonly GameCard[] = [
     deck: 'chance',
     title: "Eyal Shani's Cauliflower Poetry",
     description:
-      'Chef Eyal weeps over your roasted pita crust and calls it "a soul crying in tahini." Collect ₪150!',
-    effect: { kind: 'money', amount: 150 },
+      'Chef Eyal weeps over your roasted pita crust and calls it "a soul crying in tahini." Collect ₪60!',
+    effect: { kind: 'money', amount: 60 },
   },
   {
     id: 'chance-blockbuster-vhs',
     deck: 'chance',
     title: 'Blockbuster Tel Aviv VHS Fee',
-    description: 'You forgot to rewind your "Givat Halfon" tape before returning it. Pay ₪50.',
-    effect: { kind: 'money', amount: -50 },
+    description: 'You forgot to rewind your "Givat Halfon" tape before returning it. Pay ₪30.',
+    effect: { kind: 'money', amount: -30 },
   },
   {
     id: 'chance-jail',
@@ -483,16 +483,16 @@ export const CHANCE_CARDS: readonly GameCard[] = [
     deck: 'chance',
     title: 'Tamagotchi & Grill Maintenance',
     description:
-      'Your 90s Tamagotchi beeped during rush hour! Pay ₪25 per Stand and ₪100 per Flagship.',
-    effect: { kind: 'repairs', perStand: 25, perFlagship: 100 },
+      'Your 90s Tamagotchi beeped during rush hour! Pay ₪12 per Stand and ₪45 per Flagship.',
+    effect: { kind: 'repairs', perStand: 12, perFlagship: 45 },
   },
   {
     id: 'chance-pay-players',
     deck: 'chance',
     title: 'Gordon Beach Matkot & Goldstar Round',
     description:
-      'You lose a heated Matkot rally and buy everyone cold Goldstars and chips. Pay ₪50 to each player.',
-    effect: { kind: 'payEachPlayer', amount: 50 },
+      'You lose a heated Matkot rally and buy everyone cold Goldstars and chips. Pay ₪10 to each rival.',
+    effect: { kind: 'payEachPlayer', amount: 10 },
   },
 ] as const;
 
@@ -509,77 +509,77 @@ export const COMMUNITY_CARDS: readonly GameCard[] = [
     id: 'community-poggim',
     deck: 'community',
     title: 'Dizengoff Center Poggim Champion!',
-    description: 'Your metallic slammer wipes out the rooftop tournament! Sell rare Pogs for ₪200.',
-    effect: { kind: 'money', amount: 200 },
+    description: 'Your metallic slammer wipes out the rooftop tournament! Sell rare Pogs for ₪75.',
+    effect: { kind: 'money', amount: 75 },
   },
   {
     id: 'community-assaf-granit',
     deck: 'community',
     title: 'Assaf Granit Kitchen Shoutout',
     description:
-      'Assaf bangs a frying pan at Machne Yehuda in honor of your shawarma cut. Collect ₪100!',
-    effect: { kind: 'money', amount: 100 },
+      'Assaf bangs a frying pan at Machne Yehuda in honor of your shawarma cut. Collect ₪45!',
+    effect: { kind: 'money', amount: 45 },
   },
   {
     id: 'community-bazooka',
     deck: 'community',
     title: 'Bazooka Gum Fortune Came True!',
-    description: '"By age 21 you will reach the moon — or open a pita stand." Collect ₪50.',
-    effect: { kind: 'money', amount: 50 },
+    description: '"By age 21 you will reach the moon — or open a pita stand." Collect ₪25.',
+    effect: { kind: 'money', amount: 25 },
   },
   {
     id: 'community-krembo',
     deck: 'community',
     title: 'First Rain Krembo Craze',
     description:
-      'Winter arrived and your Strauss Mocha Krembo stash sells out overnight. Collect ₪75.',
-    effect: { kind: 'money', amount: 75 },
+      'Winter arrived and your Strauss Mocha Krembo stash sells out overnight. Collect ₪35.',
+    effect: { kind: 'money', amount: 35 },
   },
   {
     id: 'community-ruti-broudo',
     deck: 'community',
     title: 'Ruti Broudo Hospitality Award',
-    description: 'Ruti praises your dining room warmth and crisp fries. Collect ₪120!',
-    effect: { kind: 'money', amount: 120 },
+    description: 'Ruti praises your dining room warmth and crisp fries. Collect ₪55!',
+    effect: { kind: 'money', amount: 55 },
   },
   {
     id: 'community-telecard',
     deck: 'community',
     title: 'Bezeq Telecard Runs Out Mid-Call',
     description:
-      'Your 50-unit phone booth card died while ordering meat! Buy a new Telecard for ₪50.',
-    effect: { kind: 'money', amount: -50 },
+      'Your 50-unit phone booth card died while ordering meat! Buy a new Telecard for ₪25.',
+    effect: { kind: 'money', amount: -25 },
   },
   {
     id: 'community-haim-cohen',
     deck: 'community',
     title: 'Haim Cohen "Shum, Pilpel" Masterclass',
     description:
-      'You splurge on prime lamb shoulder and fresh herbs after watching Channel 1. Pay ₪100.',
-    effect: { kind: 'money', amount: -100 },
+      'You splurge on prime lamb shoulder and fresh herbs after watching Channel 1. Pay ₪60.',
+    effect: { kind: 'money', amount: -60 },
   },
   {
     id: 'community-bamba-bissli',
     deck: 'community',
     title: 'Emergency Bamba & Grill Bissli Restock',
-    description: 'Late-night munchies hit the kitchen crew hard. Pay ₪75 for snack supplies.',
-    effect: { kind: 'money', amount: -75 },
+    description: 'Late-night munchies hit the kitchen crew hard. Pay ₪40 for snack supplies.',
+    effect: { kind: 'money', amount: -40 },
   },
   {
     id: 'community-abu-hassan',
     deck: 'community',
     title: 'Abu Hassan Secret Masabacha Jar',
     description:
-      'Every rival chef pays ₪50 for a warm bowl of Jaffa hummus before it sells out at noon!',
-    effect: { kind: 'collectFromEachPlayer', amount: 50 },
+      'Every rival chef pays ₪10 for a warm bowl of Jaffa hummus before it sells out at noon!',
+    effect: { kind: 'collectFromEachPlayer', amount: 10 },
   },
   {
     id: 'community-repairs',
     deck: 'community',
     title: 'Municipal Signage & Mangal Upgrade',
     description:
-      'Tel Aviv-Yafo requires shiny new neon signs: pay ₪40 per Stand and ₪115 per Flagship.',
-    effect: { kind: 'repairs', perStand: 40, perFlagship: 115 },
+      'Tel Aviv-Yafo requires shiny new neon signs: pay ₪16 per Stand and ₪60 per Flagship.',
+    effect: { kind: 'repairs', perStand: 16, perFlagship: 60 },
   },
   {
     id: 'community-jail-free',

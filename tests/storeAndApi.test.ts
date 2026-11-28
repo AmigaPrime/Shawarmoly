@@ -1056,6 +1056,167 @@ describe('httpApi active room admission', () => {
   });
 });
 
+describe('httpApi match closing deadline', () => {
+  it.each([
+    'poll',
+    'auction action',
+    'minigame action',
+    'ping',
+    'fresh join',
+    'saved join',
+    'leave',
+  ] as const)('closes a stalled room on its first %s after the deadline', async (entry) => {
+    type Session = { roomCode: string; playerId: string; reconnectToken: string };
+    type Reply = {
+      status: number;
+      data: {
+        code?: string;
+        error?: string;
+        joined?: Session;
+        left?: boolean;
+        state?: GameState;
+        version?: number;
+        events?: GameEvent[];
+        versionedEvents?: Array<{ version: number; event: GameEvent }>;
+        serverTime?: number;
+        unchanged?: boolean;
+      };
+    };
+    const request = async (options: Parameters<typeof makeMockReqRes>[0]): Promise<Reply> => {
+      const { req, res, result } = makeMockReqRes(options);
+      await handleApiRequest(req, res, { mode: 'vercel' });
+      const { statusCode, bodyText } = result();
+      return { status: statusCode, data: JSON.parse(bodyText) as Reply['data'] };
+    };
+    const post = (message: ClientMessage, session?: Session) =>
+      request({ method: 'POST', url: '/api/action', body: { ...session, message } });
+    const store = new MemoryRoomStore();
+    let now = Date.now();
+    const clock = spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const host = (
+        await post({
+          type: 'createRoom',
+          playerName: 'Host',
+          settings: { roguelikeMode: false },
+        })
+      ).data.joined!;
+      const { roomCode } = host;
+      const join = { type: 'joinRoom', roomCode, playerName: 'Guest' } as const;
+      const guest = (await post(join)).data.joined!;
+      if (entry === 'poll') await post({ type: 'addBot' }, host);
+      const started = await post({ type: 'startGame' }, host);
+      const deadline = now + 60 * 60 * 1000;
+      expect(started.data.state?.matchEndsAt).toBe(deadline);
+      const before = (await store.get(roomCode))!;
+      before.lastSeen[host.playerId] = deadline - 1;
+      before.lastSeen[guest.playerId] = deadline - 1;
+      if (entry === 'poll') {
+        const bot = before.state.players.find((p) => p.isBot)!;
+        before.state.currentTurnIndex = before.state.turnOrder.indexOf(bot.id);
+      } else if (entry === 'auction action') {
+        before.state.phase = 'auction';
+        before.state.pendingTileIndex = 1;
+        before.state.auction = {
+          tileIndex: 1,
+          highestBid: 50,
+          highestBidderId: guest.playerId,
+          passedPlayerIds: [],
+          endsAt: deadline - 1,
+        };
+      } else if (entry === 'minigame action') {
+        before.state.phase = 'minigame';
+        before.state.minigame = {
+          id: 'mg-closing',
+          gameId: 'spit-carve',
+          tileIndex: 3,
+          challengerId: host.playerId,
+          opponentId: guest.playerId,
+          stake: 100,
+          seed: 7,
+          startedAt: now,
+          endsAt: deadline - 60_000,
+          scores: { [guest.playerId]: 50 },
+          movement: { steps: 0, diceTotal: 3, lapsBefore: 0, collectGo: true, stealOnPass: true },
+        };
+      } else if (entry === 'saved join') {
+        before.state.players.find((p) => p.id === guest.playerId)!.connected = false;
+      }
+      await store.set(roomCode, before);
+      now = deadline;
+
+      const poll = (since: number) =>
+        request({ method: 'GET', url: `/api/state?roomCode=${roomCode}&since=${since}` });
+      let first: Reply;
+      if (entry === 'poll') {
+        const [a, b] = await Promise.all([poll(before.version), poll(before.version)]);
+        expect(a).toEqual(b);
+        first = a;
+      } else if (entry === 'auction action') {
+        const invalid = await post({ type: 'rollDice' }, { ...host, reconnectToken: 'invalid' });
+        expect(invalid.data.code).toBe('SESSION_EXPIRED');
+        expect((await store.get(roomCode))?.state.status).toBe('playing');
+        first = await post({ type: 'passAuction' }, host);
+      } else if (entry === 'minigame action') {
+        first = await post(
+          { type: 'submitMinigameScore', minigameId: 'mg-closing', score: 90 },
+          host,
+        );
+      } else if (entry === 'ping') {
+        first = await post({ type: 'ping' }, host);
+        expect(first.data.serverTime).toBe(deadline);
+      } else if (entry === 'fresh join') {
+        const rejected = await post({ ...join, playerName: 'Late arrival' });
+        expect(rejected.status).toBe(400);
+        expect(rejected.data.error).toBe('Game has already finished');
+        expect((await store.get(roomCode))?.state.status).toBe('finished');
+        first = await poll(before.version);
+      } else if (entry === 'leave') {
+        first = await post({ type: 'leaveRoom' }, guest);
+        expect(first.data.left).toBe(true);
+        expect(first.data.state?.players.find((p) => p.id === guest.playerId)?.connected).toBe(
+          false,
+        );
+      } else {
+        const invalid = await post({ ...join, reconnectToken: 'invalid' });
+        expect(invalid.data.code).toBe('SESSION_EXPIRED');
+        expect((await store.get(roomCode))?.state.status).toBe('playing');
+        first = await post({ ...join, reconnectToken: guest.reconnectToken });
+        expect(first.data.joined).toEqual(guest);
+        expect(first.data.state?.players.find((p) => p.id === guest.playerId)?.connected).toBe(
+          true,
+        );
+      }
+      expect(first.status).toBe(200);
+      expect(first.data.state).toMatchObject({
+        status: 'finished',
+        finishReason: 'deadline',
+        lastDice: null,
+        lastMinigameResult: null,
+      });
+      expect(first.data.state?.players).toHaveLength(before.state.players.length);
+      expect(first.data.state?.properties[1]?.ownerId).toBeNull();
+      const closingVersion = before.version + 1;
+      const finalVersion = closingVersion + (entry === 'saved join' || entry === 'leave' ? 1 : 0);
+      expect(first.data.version).toBe(finalVersion);
+      expect(first.data.events?.map((e) => e.type)).toEqual(['gameWon']);
+      expect(first.data.versionedEvents).toEqual([
+        { version: closingVersion, event: first.data.events![0] },
+      ]);
+      expect((await poll(finalVersion)).data).toMatchObject({
+        unchanged: true,
+        version: finalVersion,
+      });
+      const saved = (await store.get(roomCode))!;
+      expect(saved.events.filter((event) => event.event.type === 'gameWon')).toEqual(
+        first.data.versionedEvents!,
+      );
+    } finally {
+      clock.mockRestore();
+    }
+  });
+});
+
 describe('httpApi mini-game showdowns (serverless)', () => {
   it('toggles minigamesEnabled, lets bots submit lazily, accepts human scores, and expires stale duels', async () => {
     const port = await startCustomApiServer(15);

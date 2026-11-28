@@ -93,6 +93,7 @@ export class LobbyView {
   }
 
   render(state: GameState | null, playerId: string | null, restoringRoomCode: string | null): void {
+    const previousRoomCode = this.lastState?.roomCode;
     this.lastState = state;
     this.lastPlayerId = playerId;
 
@@ -114,7 +115,7 @@ export class LobbyView {
         this.clearLandingRefs();
         this.root.innerHTML = `
           <div class="lobby-backdrop">
-            <div class="lobby-shell lobby-shell-restoring" role="status">
+            <div class="lobby-shell lobby-shell-restoring is-entering" role="status">
               <strong>Resuming kitchen ${escapeHtml(restoringRoomCode)}…</strong>
               <p class="lobby-tagline">Reconnecting to your seat.</p>
             </div>
@@ -134,9 +135,10 @@ export class LobbyView {
     }
 
     // Waiting Room (state.status === 'lobby')
+    const entering = this.mode !== 'waiting' || state.roomCode !== previousRoomCode;
     this.mode = 'waiting';
     this.clearLandingRefs();
-    this.renderWaitingRoom(state, playerId);
+    this.renderWaitingRoom(state, playerId, entering);
   }
 
   setError(msg: string | null): void {
@@ -177,7 +179,7 @@ export class LobbyView {
     this.mode = 'landing';
     this.root.innerHTML = `
       <div class="lobby-backdrop">
-        <div class="lobby-shell lobby-shell-landing">
+        <div class="lobby-shell lobby-shell-landing is-entering">
           <div class="lobby-hero">
             <h1 class="lobby-logo">🥙 SHAWARMOLY</h1>
             <p class="lobby-subtitle">SHAWARMA WARS • ISRAEL 90s EDITION</p>
@@ -450,11 +452,18 @@ export class LobbyView {
     }
   }
 
-  private renderWaitingRoom(state: GameState, playerId: string | null): void {
-    const previousShell = this.root.querySelector<HTMLElement>('.lobby-shell-waiting');
-    const previousContent = previousShell?.querySelector<HTMLElement>('.waiting-content');
-    const shellScroll = previousShell?.scrollTop ?? 0;
-    const contentScroll = previousContent?.scrollTop ?? 0;
+  private renderWaitingRoom(state: GameState, playerId: string | null, entering = false): void {
+    let shell = entering ? null : this.root.querySelector<HTMLElement>('.lobby-shell-waiting');
+    if (!shell) {
+      const backdrop = document.createElement('div');
+      backdrop.className = 'lobby-backdrop';
+      shell = document.createElement('div');
+      shell.className = 'lobby-shell lobby-shell-waiting is-entering';
+      backdrop.append(shell);
+      this.root.replaceChildren(backdrop);
+    }
+    const shellScroll = shell.scrollTop;
+    const contentScroll = shell.querySelector<HTMLElement>('.waiting-content')?.scrollTop ?? 0;
     const me = state.players.find((p) => p.id === playerId) ?? null;
     const isHost = Boolean(playerId && state.hostId === playerId);
     const takenPieces = new Set(state.players.filter((p) => p.id !== playerId).map((p) => p.piece));
@@ -523,9 +532,7 @@ export class LobbyView {
         </div>`
       : '';
 
-    this.root.innerHTML = `
-      <div class="lobby-backdrop">
-        <div class="lobby-shell lobby-shell-waiting">
+    shell.innerHTML = `
           <div class="waiting-content">
           <div class="waiting-header">
             <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
@@ -636,13 +643,10 @@ export class LobbyView {
                   </div>`
             }
           </div>
-        </div>
-      </div>
     `;
 
-    const shell = this.root.querySelector<HTMLElement>('.lobby-shell-waiting');
-    const content = shell?.querySelector<HTMLElement>('.waiting-content');
-    if (shellScroll && shell) shell.scrollTop = shellScroll;
+    const content = shell.querySelector<HTMLElement>('.waiting-content');
+    if (shellScroll) shell.scrollTop = shellScroll;
     if (contentScroll && content) content.scrollTop = contentScroll;
 
     this.root

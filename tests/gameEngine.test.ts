@@ -16,7 +16,6 @@ import {
   declineProperty,
   endTurn,
   getCurrentPlayer,
-  getEffectivePrice,
   getPlayerNetWorth,
   mortgageProperty,
   ownsFullGroup,
@@ -27,6 +26,7 @@ import {
   rerollBoons,
   rerollDice,
   resolveExpiredAuction,
+  resolveExpiredMatch,
   resolveExpiredMinigame,
   respondTrade,
   rollDice,
@@ -54,18 +54,22 @@ import {
   GO_TO_JAIL_TILE_INDEX,
   JAIL_BAIL,
   JAIL_TILE_INDEX,
+  MATCH_DURATION_MS,
+  MAX_GAME_ROUNDS,
+  MAX_PASSIVE_INCOME,
   MAX_PLAYERS,
   MAX_REROLL_TOKENS,
   MINIGAME_BASE_STAKE,
+  MINIGAME_HEAT_STAKE_STEP,
   MINIGAME_MAX_STAKE,
   MINIGAME_SERVER_GRACE_MS,
   MINIGAME_START_BUFFER_MS,
-  MINIGAME_TIE_BONUS,
   MIN_PLAYERS,
   PASS_GO_BONUS,
   PIECE_CATALOG,
   STARTING_REROLL_TOKENS,
 } from '../shared/constants';
+import { getEffectivePrice } from '../shared/economy';
 import type { ColorGroup, GameCard, GameState, PieceId } from '../shared/types';
 
 function setupPlayingGame(
@@ -90,6 +94,115 @@ function setupPlayingGame(
 function getOrderedIds(state: GameState): string[] {
   return [...state.turnOrder];
 }
+
+describe('Match closing and balance invariants', () => {
+  it('closes after the entire final round and shares exact ties without favoring a seat', () => {
+    let state = setupPlayingGame(3);
+    const [first, middle, last] = getOrderedIds(state) as [string, string, string];
+    const out = state.players.find((player) => player.id === middle)!;
+    out.bankrupt = true;
+    out.cash = 100_000;
+
+    for (let round = 1; round <= MAX_GAME_ROUNDS; round++) {
+      for (const id of [first, last]) {
+        expect(state.status).toBe('playing');
+        expect(state.roundNumber).toBe(round);
+        expect(getCurrentPlayer(state)?.id).toBe(id);
+        // Resolve the same small tax every turn; neither active seat gets an extra turn.
+        state.players.find((player) => player.id === id)!.position = 35;
+        state = rollDice(state, id, [1, 2]).state;
+        expect(state.phase).toBe('postRoll');
+        const result = endTurn(state, id);
+        state = result.state;
+        if (state.status === 'finished') {
+          expect(result.events.filter((event) => event.type === 'gameWon')).toHaveLength(1);
+        }
+      }
+    }
+    expect(state).toMatchObject({ finishReason: 'roundLimit', winnerId: null });
+    expect(state.finalStandings).toHaveLength(2);
+    expect(state.finalStandings?.map(({ netWorth }) => netWorth)).toEqual([300, 300]);
+    expect(endTurn(state, last).error).toBe('Game is not in progress');
+  });
+
+  it('freezes the net-worth ledger at the clock deadline, including mortgages, upgrades, and debt', () => {
+    const lobby = createInitialGameState('FINISH', 'a', { roguelikeMode: false });
+    lobby.players.push(createPlayer('a', 'A', 'chef-hat', false));
+    lobby.players.push(createPlayer('b', 'B', 'pita-wrap', false));
+    expect(resolveExpiredMatch(lobby, MATCH_DURATION_MS)).toBeNull();
+
+    const state = startGame(lobby, 'a', undefined, 1000).state;
+    expect(state.matchEndsAt).toBe(1000 + MATCH_DURATION_MS);
+    state.properties[1]!.ownerId = 'a';
+    state.properties[1]!.mortgaged = true;
+    state.properties[3]!.ownerId = 'b';
+    state.properties[3]!.level = 2;
+    state.debt = { playerId: 'b', amountOwed: 85, creditorId: null, reason: 'Tax' };
+    state.phase = 'debt';
+    expect(resolveExpiredMatch(state, state.matchEndsAt! - 1)).toBeNull();
+    const finished = resolveExpiredMatch(state, state.matchEndsAt!)!;
+    expect(finished.state).toMatchObject({
+      status: 'finished',
+      phase: 'postRoll',
+      debt: null,
+      finishReason: 'deadline',
+      winnerId: 'a',
+      finalStandings: [
+        { playerId: 'a', netWorth: 1530 },
+        { playerId: 'b', netWorth: 1525 },
+      ],
+    });
+    expect(finished.events[0]).toMatchObject({ type: 'gameWon', playerId: 'a' });
+    expect(resolveExpiredMatch(finished.state)).toBeNull();
+  });
+
+  it('compresses high rent without flattening upgrade levels and caps cash creation from royalties', () => {
+    const state = setupPlayingGame(2, 500, true);
+    const [payer, owner] = getOrderedIds(state) as [string, string];
+    state.activeMutator = null;
+    const chef = state.players.find((player) => player.id === owner)!;
+    chef.boons = [
+      createBoonInstance('passiveIncome', 'heroic'),
+      createBoonInstance('skhugCrit', 'heroic'),
+    ];
+    for (const prop of Object.values(state.properties)) prop.ownerId = owner;
+    const flagship = state.properties[39]!;
+    flagship.level = 4;
+    const levelFour = calculateRent(state, 39, 3);
+    flagship.level = 5;
+    expect(calculateRent(state, 39, 3)).toBeGreaterThan(levelFour);
+    state.phase = 'preRoll';
+    state.players.find((player) => player.id === payer)!.position = 36;
+    const rolled = rollDice(state, payer, [1, 2], undefined, () => 0);
+    const paid = rolled.events.find((event) => event.type === 'rentPaid')!;
+    expect(paid.amount).toBeGreaterThan(levelFour);
+    expect(paid.amount).toBeLessThanOrEqual(325);
+    const cashBefore = rolled.state.players.find((player) => player.id === owner)!.cash;
+    const next = endTurn(rolled.state, payer).state;
+    expect(next.players.find((player) => player.id === owner)!.cash - cashBefore).toBe(
+      MAX_PASSIVE_INCOME,
+    );
+  });
+
+  it('only distributes paid taxes, splitting at most a quarter among siphoners', () => {
+    const state = setupPlayingGame(8, DEFAULT_STARTING_CASH, true);
+    const { id: payer } = getCurrentPlayer(state)!;
+    state.activeMutator = null;
+    state.phase = 'preRoll';
+    for (const player of state.players) player.boons = [createBoonInstance('taxSiphon', 'heroic')];
+    const chef = state.players.find((player) => player.id === payer)!;
+    chef.position = 1;
+    chef.cash = 199;
+    const before = rollDice(state, payer, [1, 2]).state;
+    expect(before.freeParkingPot).toBe(0);
+    const rivalCash = () => before.players.filter((p) => p.id !== payer).map((p) => p.cash);
+    expect(rivalCash()).toEqual(Array<number>(7).fill(1500));
+    before.players.find((player) => player.id === payer)!.cash = 200;
+    expect(trySettleDebt(before, [])).toBe(true);
+    expect(before.freeParkingPot).toBe(151);
+    expect(rivalCash()).toEqual(Array<number>(7).fill(1507));
+  });
+});
 
 describe('Shawarmoly Board Integrity', () => {
   it('has exactly 40 sequential tiles, 4 delivery hubs, 2 utilities, and 8 valid color groups', () => {
@@ -772,13 +885,13 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
     state.properties[39]!.level = 5;
 
     const player1 = state.players.find((p) => p.id === p1)!;
-    player1.cash = 1950;
+    player1.cash = 792;
     player1.position = 35;
     state.properties[15]!.ownerId = p1;
 
-    state = rollDice(state, p1, [2, 2]).state; // lands on 39 -> owes 2000 > 1950
+    state = rollDice(state, p1, [2, 2]).state; // tile 39 nominal rent 2000 softens to 842.
     expect(state.phase).toBe('debt');
-    expect(state.debt?.amountOwed).toBe(2000);
+    expect(state.debt?.amountOwed).toBe(842);
     expect(state.debt?.creditorId).toBe(p2);
 
     // trySettleDebt returns false when cash is still too low
@@ -1318,7 +1431,7 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     // Give turboReroll + 1 token, roll onto tile 1 (awaitingBuyDecision), then Fated Dash to tile 4
     const player1 = state.players.find((p) => p.id === p1)!;
     player1.rerollTokens = 1;
-    player1.boons = [createBoonInstance('turboReroll', 'rare')]; // +55
+    player1.boons = [createBoonInstance('turboReroll', 'rare')];
     state.phase = 'preRoll';
     state = rollDice(state, p1, [1, 0]).state; // tile 1 -> awaitingBuyDecision
     expect(state.phase).toBe('awaitingBuyDecision');
@@ -1329,7 +1442,7 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     expect(dashed.events.some((e) => e.type === 'diceRerolled')).toBe(true);
     expect(dashed.events.some((e) => e.type === 'diceRolled')).toBe(true);
     expect(dashed.state.players.find((p) => p.id === p1)!.rerollTokens).toBe(0);
-    expect(dashed.state.players.find((p) => p.id === p1)!.cash).toBe(cashBeforeDash + 55);
+    expect(dashed.state.players.find((p) => p.id === p1)!.cash).toBe(cashBeforeDash + 8);
     expect(dashed.state.players.find((p) => p.id === p1)!.position).toBe(3);
 
     // Without turboReroll -> no bonus cash
@@ -1361,7 +1474,7 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     // Give P1 passiveIncome, 2 properties (1 mortgaged), and turboReroll with 0 tokens
     const pl1 = state.players.find((p) => p.id === p1)!;
     pl1.boons = [
-      createBoonInstance('passiveIncome', 'common'), // +15 per non-mortgaged
+      createBoonInstance('passiveIncome', 'common'),
       createBoonInstance('turboReroll', 'common'),
     ];
     pl1.rerollTokens = 0;
@@ -1370,14 +1483,14 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     state.properties[3]!.mortgaged = true;
     const p1CashBefore = pl1.cash;
 
-    // P2 finishes turn -> wraps back to P1 -> Heat Level 2 + passiveIncome (+15) + turboReroll refill
+    // P2 finishes turn -> wraps back to P1 with higher Heat, royalties, and a Dash refill.
     state = rollDice(state, p2, [1, 2]).state;
     state.phase = 'postRoll';
     const wrapRes = endTurn(state, p2, () => 0);
     expect(wrapRes.events.some((e) => e.type === 'haflaHeatUp')).toBe(true);
     state = wrapRes.state;
     expect(state.heatLevel).toBe(2);
-    expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1CashBefore + 15);
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1CashBefore + 4);
     expect(state.players.find((p) => p.id === p1)!.rerollTokens).toBe(1);
     expect(state.phase).toBe('preRoll');
   });
@@ -1393,8 +1506,8 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
 
     // 1. passSteal + goBonus + ambaFlood + Lap Boon Offer on passing GO
     pl1.boons = [
-      createBoonInstance('goBonus', 'common'), // +80
-      createBoonInstance('passSteal', 'common'), // +25
+      createBoonInstance('goBonus', 'common'),
+      createBoonInstance('passSteal', 'common'),
     ];
     pl1.position = 37;
     pl1.rerollTokens = MAX_REROLL_TOKENS - 1;
@@ -1419,9 +1532,9 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     expect(state.players.find((p) => p.id === p1)!.lapsCompleted).toBe(1);
     expect(state.players.find((p) => p.id === p1)!.rerollTokens).toBe(MAX_REROLL_TOKENS);
     expect(state.players.find((p) => p.id === p1)!.cash).toBe(
-      p1Start + PASS_GO_BONUS + 80 + 100 + 25,
+      p1Start + PASS_GO_BONUS + 15 + 40 + 5,
     );
-    expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2Start - 25);
+    expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2Start - 5);
     expect(state.players.find((p) => p.id === p3)!.cash).toBe(p3Start);
     state = chooseBoon(state, p1, state.pendingBoon!.choices[0]!.id).state;
     expect(state.phase).toBe('awaitingBuyDecision');
@@ -1430,7 +1543,7 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     state.phase = 'preRoll';
     state.players.find((p) => p.id === p1)!.position = 1;
     state.players.find((p) => p.id === p1)!.boons = [
-      createBoonInstance('doublesLightning', 'common'), // 40
+      createBoonInstance('doublesLightning', 'common'),
     ];
     state.activeMutator = {
       id: 'haflaNight',
@@ -1444,22 +1557,20 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     const zapRes = rollDice(state, p1, [2, 2]);
     expect(zapRes.events.some((e) => e.type === 'lightningZap')).toBe(true);
     state = zapRes.state;
-    // Zapped both p2 and p3 for 40 each (+80) + 100 haflaNight = +180
-    expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1BeforeZap + 180);
-    expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2BeforeZap - 40);
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1BeforeZap + 40);
+    expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2BeforeZap - 5);
 
-    // 3. luckySeven grants cash + 1 bonus roll via endTurn
+    // Lucky Seven awards cash without extending the turn.
     state.phase = 'postRoll';
     state.players.find((p) => p.id === p1)!.doublesCount = 0;
-    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('luckySeven', 'common')]; // +80
+    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('luckySeven', 'common')];
     state.players.find((p) => p.id === p1)!.position = 13; // +7 -> 20 (Free Parking)
     state.phase = 'preRoll';
     const cashBefore7 = state.players.find((p) => p.id === p1)!.cash;
     state = rollDice(state, p1, [3, 4]).state;
-    expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashBefore7 + 80);
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashBefore7 + 8);
     state = endTurn(state, p1).state;
-    expect(getCurrentPlayer(state)!.id).toBe(p1);
-    expect(state.phase).toBe('preRoll');
+    expect(getCurrentPlayer(state)!.id).toBe(p2);
   });
 
   it('applies Heat, mutators, boons, skhugCrit, and rentShield to rent, prices, taxes, bail, cards, mortgage & auction', () => {
@@ -1467,7 +1578,7 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     const [p1, p2] = getOrderedIds(state) as [string, string];
     state = chooseBoon(state, p1, state.pendingBoon!.choices[0]!.id).state;
 
-    // 1. calculateRent with heatLevel=2 (+10%), rushHour (*1.25), sherutStrike (*2 on hub), rentBoost, upgradedBoost, hubMaster, pitaSurcharge
+    // 1. Heat and rent modifiers still affect prices below the soft cap.
     state.heatLevel = 2;
     state.activeMutator = {
       id: 'rushHour',
@@ -1478,17 +1589,16 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     };
     const owner = state.players.find((p) => p.id === p2)!;
     owner.boons = [
-      createBoonInstance('rentBoost', 'common'), // +20%
-      createBoonInstance('upgradedBoost', 'common'), // +30%
-      createBoonInstance('hubMaster', 'common'), // +50%
-      createBoonInstance('pitaSurcharge', 'common'), // +50
-      createBoonInstance('skhugCrit', 'common'), // 20% crit
+      createBoonInstance('rentBoost', 'common'),
+      createBoonInstance('upgradedBoost', 'common'),
+      createBoonInstance('hubMaster', 'common'),
+      createBoonInstance('pitaSurcharge', 'common'),
+      createBoonInstance('skhugCrit', 'common'),
     ];
     state.properties[1]!.ownerId = p2;
     state.properties[3]!.ownerId = p2;
     state.properties[1]!.level = 1; // base rent 10
-    // 10 * 1.1 * 1.25 * 1.2 * 1.3 + 50 = 21.45 + 50 = 71.45 -> 71
-    expect(calculateRent(state, 1, 5)).toBe(71);
+    expect(calculateRent(state, 1, 5)).toBe(17);
 
     state.activeMutator = {
       id: 'sherutStrike',
@@ -1498,21 +1608,20 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
       color: '#eab308',
     };
     state.properties[5]!.ownerId = p2; // hub base 25
-    // 25 * 1.1 * 2 * 1.2 * 1.5 + 50 = 99 + 50 = 149
-    expect(calculateRent(state, 5, 5)).toBe(149);
+    expect(calculateRent(state, 5, 5)).toBe(45);
 
     // 2. skhugCrit + rentShield during rollDice landing
     const payer = state.players.find((p) => p.id === p1)!;
-    payer.boons = [createBoonInstance('rentShield', 'heroic')]; // -50%
+    payer.boons = [createBoonInstance('rentShield', 'heroic')];
     payer.position = 2;
     const p1CashBeforeRent = payer.cash;
-    const critRes = rollDice(state, p1, [1, 2], undefined, () => 0); // lands on tile 5 (149 -> *2 = 298 -> *0.5 = 149)
+    const critRes = rollDice(state, p1, [1, 2], undefined, () => 0);
     expect(critRes.events.some((e) => e.type === 'critRent')).toBe(true);
     state = critRes.state;
-    expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1CashBeforeRent - 149);
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1CashBeforeRent - 52);
 
     // 3. getEffectivePrice: buildDiscount + shukSale
-    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('buildDiscount', 'common')]; // 15%
+    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('buildDiscount', 'common')];
     state.activeMutator = {
       id: 'shukSale',
       name: 'Shuk Sale',
@@ -1521,8 +1630,8 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
       color: '#14b8a6',
     };
     expect(getEffectivePrice(state, state.players.find((p) => p.id === p1)!, 0, true)).toBe(0);
-    expect(getEffectivePrice(state, state.players.find((p) => p.id === p1)!, 100, true)).toBe(65); // 35% off
-    expect(getEffectivePrice(state, state.players.find((p) => p.id === p1)!, 100, false)).toBe(85); // 15% off
+    expect(getEffectivePrice(state, state.players.find((p) => p.id === p1)!, 100, true)).toBe(85);
+    expect(getEffectivePrice(state, state.players.find((p) => p.id === p1)!, 100, false)).toBe(95);
 
     // 4. tax with auditBlitz + auditImmunity + taxSiphon
     state.activeMutator = {
@@ -1532,16 +1641,16 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
       emoji: '📋',
       color: '#64748b',
     };
-    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('auditImmunity', 'common')]; // 40% off
-    state.players.find((p) => p.id === p2)!.boons = [createBoonInstance('taxSiphon', 'common')]; // +60
+    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('auditImmunity', 'common')];
+    state.players.find((p) => p.id === p2)!.boons = [createBoonInstance('taxSiphon', 'common')];
     state.players.find((p) => p.id === p1)!.position = 1;
     state.phase = 'preRoll';
     const p1PreTax = state.players.find((p) => p.id === p1)!.cash;
     const p2PreTax = state.players.find((p) => p.id === p2)!.cash;
-    // Tile 4 tax = 200 -> auditBlitz *2 = 400 -> auditImmunity -40% = 240
     state = rollDice(state, p1, [1, 2]).state;
-    expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1PreTax - 240);
-    expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2PreTax + 60);
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1PreTax - 213);
+    expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2PreTax + 6);
+    expect(state.freeParkingPot).toBe(200);
 
     // 5. Free jail bail with auditImmunity (payBail + 3rd jail roll)
     state.players.find((p) => p.id === p1)!.inJail = true;
@@ -1560,7 +1669,7 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashPre3rd);
 
     // 6. cardBonus
-    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('cardBonus', 'common')]; // +75
+    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('cardBonus', 'common')];
     state.players.find((p) => p.id === p1)!.position = 4;
     state.phase = 'preRoll';
     const cashPreCard = state.players.find((p) => p.id === p1)!.cash;
@@ -1571,22 +1680,21 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
       description: 'Test',
       effect: { kind: 'money', amount: 25 },
     }).state;
-    expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashPreCard + 75 + 25);
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashPreCard + 8 + 25);
 
-    // 7. shukBargain mortgage (+50%) & unmortgage (0% interest)
+    // 7. Shuk Haggler reduces interest, not the principal; recycling cannot create cash.
     state.properties[6]!.ownerId = p1;
-    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('shukBargain', 'rare')]; // +50%
-    const mv6 = getTile(6).mortgageValue!; // 50
+    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('shukBargain', 'rare')];
+    const worthBeforeMortgage = getPlayerNetWorth(state, p1);
     const cashPreMort = state.players.find((p) => p.id === p1)!.cash;
     state = mortgageProperty(state, p1, 6).state;
-    expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashPreMort + Math.round(mv6 * 1.5));
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashPreMort + 50);
+    expect(getPlayerNetWorth(state, p1)).toBe(worthBeforeMortgage);
     state = unmortgageProperty(state, p1, 6).state;
-    expect(state.players.find((p) => p.id === p1)!.cash).toBe(
-      cashPreMort + Math.round(mv6 * 1.5) - mv6,
-    );
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashPreMort - 3);
 
     // 8. auctionRebate
-    state.players.find((p) => p.id === p2)!.boons = [createBoonInstance('auctionRebate', 'common')]; // +100
+    state.players.find((p) => p.id === p2)!.boons = [createBoonInstance('auctionRebate', 'common')];
     state.players.find((p) => p.id === p1)!.position = 5;
     state.phase = 'preRoll';
     state = rollDice(state, p1, [1, 2]).state; // tile 8 unowned
@@ -1594,7 +1702,7 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     const p2PreAuc = state.players.find((p) => p.id === p2)!.cash;
     state = placeBid(state, p2, 50, 1050).state;
     state = passAuction(state, p1, 1100).state;
-    expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2PreAuc - 50 + 100);
+    expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2PreAuc - 48);
   });
 
   it('chooses highest-rarity boon in chooseBotAction and returns null on empty choices', () => {
@@ -1818,7 +1926,9 @@ describe('Shawarma Mini-Game Showdowns (Mario Party encounters)', () => {
   it('scales stake with Hafla Heat (capped) and resumes a visit to jail', () => {
     const heat = setupDuelGame();
     heat.heatLevel = 4;
-    expect(startDuel(heat, 3).minigame!.stake).toBe(MINIGAME_BASE_STAKE + 60);
+    expect(startDuel(heat, 3).minigame!.stake).toBe(
+      MINIGAME_BASE_STAKE + 3 * MINIGAME_HEAT_STAKE_STEP,
+    );
 
     const capped = setupDuelGame();
     capped.heatLevel = 40;
@@ -1886,21 +1996,22 @@ describe('Shawarma Mini-Game Showdowns (Mario Party encounters)', () => {
     expect(finished.message).toBe(state.lastMinigameResult!.summary);
   });
 
-  it('lets the opponent win and has the bank cover stakes the loser cannot afford', () => {
+  it('lets the opponent win without a bank subsidy when the loser cannot pay the full stake', () => {
     let state = startDuel(setupDuelGame(), 3);
     const mgId = state.minigame!.id;
-    state.players.find((p) => p.id === 'a')!.cash = 30;
+    state.players.find((p) => p.id === 'a')!.cash = 9;
     const cashB = cashOf(state, 'b');
 
     state = submitMinigameScore(state, 'b', mgId, 90, 2000).state;
     state = submitMinigameScore(state, 'a', mgId, 10, 2100).state;
     expect(state.lastMinigameResult!.winnerId).toBe('b');
     expect(cashOf(state, 'a')).toBe(0);
-    expect(cashOf(state, 'b')).toBe(cashB + MINIGAME_BASE_STAKE); // bank covers the shortfall
+    expect(cashOf(state, 'b')).toBe(cashB + 9);
+    expect(state.lastMinigameResult?.stake).toBe(9);
     expect(state.phase).toBe('awaitingBuyDecision');
   });
 
-  it('awards the Hafla crowd bonus to both chefs on a tie', () => {
+  it('does not exchange money on a tie', () => {
     let state = startDuel(setupDuelGame(), 3);
     const mgId = state.minigame!.id;
     const cashA = cashOf(state, 'a');
@@ -1909,41 +2020,41 @@ describe('Shawarma Mini-Game Showdowns (Mario Party encounters)', () => {
     const res = submitMinigameScore(state, 'b', mgId, 55, 2100);
     state = res.state;
     expect(state.lastMinigameResult!.winnerId).toBeNull();
-    expect(cashOf(state, 'a')).toBe(cashA + MINIGAME_TIE_BONUS);
-    expect(cashOf(state, 'b')).toBe(cashB + MINIGAME_TIE_BONUS);
+    expect(cashOf(state, 'a')).toBe(cashA);
+    expect(cashOf(state, 'b')).toBe(cashB);
     const finished = res.events.find((e) => e.type === 'minigameFinished')!;
-    expect(finished.amount).toBe(MINIGAME_TIE_BONUS);
+    expect(finished.amount).toBe(0);
     expect(finished.playerId).toBe('a');
     expect(finished.targetPlayerId).toBe('b');
   });
 
   it('awards showdown winnings before collecting tax on the landing tile', () => {
     const base = setupDuelGame();
-    base.players.find((p) => p.id === 'a')!.cash = 150;
+    base.players.find((p) => p.id === 'a')!.cash = 190;
     let state = startDuel(base, 4, [1, 3]);
     expect(state.debt).toBeNull();
-    expect(cashOf(state, 'a')).toBe(150);
+    expect(cashOf(state, 'a')).toBe(190);
     const mgId = state.minigame!.id;
 
     state = submitMinigameScore(state, 'a', mgId, 100, 2000).state;
     state = submitMinigameScore(state, 'b', mgId, 1, 2100).state;
     expect(state.debt).toBeNull();
     expect(state.phase).toBe('postRoll');
-    expect(cashOf(state, 'a')).toBe(150 + MINIGAME_BASE_STAKE - 200);
+    expect(cashOf(state, 'a')).toBe(190 + MINIGAME_BASE_STAKE - 200);
   });
 
   it('auto-submits bot scores so human-vs-bot duels finish instantly', () => {
     let state = startDuel(setupDuelGame([false, true]), 3);
     const mgId = state.minigame!.id;
-    const res = submitMinigameScore(state, 'a', mgId, 100, 2000, () => 0); // bot scores 42
+    const res = submitMinigameScore(state, 'a', mgId, 100, 2000, () => 0);
     state = res.state;
     expect(state.minigame).toBeNull();
-    expect(state.lastMinigameResult!.scores).toEqual({ a: 100, b: 42 });
+    expect(state.lastMinigameResult!.scores).toEqual({ a: 100, b: 12 });
     expect(state.lastMinigameResult!.winnerId).toBe('a');
 
     // Tie against bot's deterministic score
     state = startDuel(setupDuelGame([false, true]), 3);
-    state = submitMinigameScore(state, 'a', state.minigame!.id, 42, 2000, () => 0).state;
+    state = submitMinigameScore(state, 'a', state.minigame!.id, 12, 2000, () => 0).state;
     expect(state.lastMinigameResult!.winnerId).toBeNull();
 
     // Bot that already submitted is not overwritten
@@ -2003,7 +2114,7 @@ describe('Shawarma Mini-Game Showdowns (Mario Party encounters)', () => {
       state.minigame!.endsAt + MINIGAME_SERVER_GRACE_MS,
       () => 0,
     );
-    expect(mixed.state.lastMinigameResult!.scores).toEqual({ a: 0, b: 42 });
+    expect(mixed.state.lastMinigameResult!.scores).toEqual({ a: 0, b: 12 });
     expect(mixed.state.lastMinigameResult!.winnerId).toBe('b');
 
     // Bot vs bot resolves immediately (no grace), keeps pre-submitted scores
@@ -2011,7 +2122,7 @@ describe('Shawarma Mini-Game Showdowns (Mario Party encounters)', () => {
     state.minigame!.scores.a = 11;
     const bots = resolveExpiredMinigame(state, 1001, () => 0);
     expect(bots.error).toBeUndefined();
-    expect(bots.state.lastMinigameResult!.scores).toEqual({ a: 11, b: 42 });
+    expect(bots.state.lastMinigameResult!.scores).toEqual({ a: 11, b: 12 });
     expect(bots.state.phase).toBe('awaitingBuyDecision');
 
     // Default now/rng parameters

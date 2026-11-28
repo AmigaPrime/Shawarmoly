@@ -5,10 +5,20 @@ import {
   COLOR_GROUP_HEX,
   COLOR_GROUP_NAMES,
   CURRENCY_SYMBOL,
+  FREE_PARKING_POT_CAP,
   HEAT_RENT_STEP,
   JAIL_BAIL,
+  MATCH_DURATION_MS,
+  MAX_GAME_ROUNDS,
   PIECE_CATALOG,
 } from '../../shared/constants';
+import {
+  balanceRent,
+  getEffectivePrice,
+  getUnmortgageCost,
+  mortgagePrincipal,
+  propertyEquity,
+} from '../../shared/economy';
 import type {
   BoardTile,
   BoonGodId,
@@ -19,6 +29,17 @@ import type {
   TradeOffer,
 } from '../../shared/types';
 import { MinigameArena, renderMinigameResultModal } from './minigames';
+
+const HEAT_PERCENT_FORMAT = new Intl.NumberFormat(undefined, {
+  style: 'percent',
+  maximumFractionDigits: 1,
+});
+
+const FINISH_SUMMARIES = {
+  lastChef: 'The last chef standing wins immediately.',
+  roundLimit: `${MAX_GAME_ROUNDS} rounds complete. Highest net worth wins.`,
+  deadline: `The ${MATCH_DURATION_MS / 60_000}-minute match timer expired. Highest net worth wins.`,
+};
 
 export interface ModalCallbacks {
   onBuyProperty(): void;
@@ -83,9 +104,12 @@ export class ModalManager {
   private state: GameState | null = null;
   private playerId: string | null = null;
   private manualModal: ActiveModal = { kind: 'none' };
+  private modalKey: string | null = null;
+  private modalCard: HTMLElement | null = null;
 
   private lastAutoBuyKey: string | null = null;
   private dismissedCardAt: number | null = null;
+  private lastFlippedCardAt: number | null = null;
   private dismissedMinigameResultId: string | null = null;
   private auctionTickTimer: number | null = null;
   private lastAuctionRenderKey: string | null = null;
@@ -131,6 +155,7 @@ export class ModalManager {
   }
 
   syncState(state: GameState, playerId: string): void {
+    if (this.state && this.state.roomCode !== state.roomCode) this.closeAll();
     this.state = state;
     this.playerId = playerId;
 
@@ -216,8 +241,8 @@ export class ModalManager {
     this.lastAuctionRenderKey = null;
     this.manualModal = { kind: 'none' };
     this.tradeDraft = null;
-    this.root.innerHTML = '';
-    this.root.classList.add('is-hidden');
+    this.lastFlippedCardAt = null;
+    this.hideModal();
   }
 
   private dismissManualModal(): void {
@@ -254,6 +279,8 @@ export class ModalManager {
       if (state.phase === 'minigame' && state.minigame) {
         this.stopAuctionTicker();
         this.lastAuctionRenderKey = null;
+        this.modalKey = null;
+        this.modalCard = null;
         this.root.classList.remove('is-hidden');
         this.minigameArena.mountOrUpdate(state, playerId);
         return;
@@ -299,10 +326,15 @@ export class ModalManager {
       ) {
         const result = state.lastMinigameResult;
         this.root.classList.remove('is-hidden');
+        const key = `minigame-result:${result.id}`;
+        if (this.modalKey === key) return;
+        this.modalKey = key;
+        this.modalCard = null;
         renderMinigameResultModal(this.root, result, state, () => {
           this.dismissedMinigameResultId = result.id;
           this.render();
         });
+        this.root.querySelector('.modal-card')?.classList.add('is-entering');
         return;
       }
 
@@ -363,8 +395,43 @@ export class ModalManager {
     }
 
     // Nothing to show
-    this.root.innerHTML = '';
+    this.hideModal();
+  }
+
+  private hideModal(): void {
+    this.modalKey = null;
+    this.modalCard = null;
+    this.root.replaceChildren();
     this.root.classList.add('is-hidden');
+  }
+
+  // Keep the animated shell in place while a presentation's live content changes.
+  private setModalContent(
+    key: string,
+    className: string,
+    content: string,
+    options?: { backdropId?: string; cardStyle?: string; animate?: boolean },
+  ): void {
+    if (this.modalKey === key && this.modalCard) {
+      const scrollTop = this.modalCard.scrollTop;
+      this.modalCard.innerHTML = content;
+      if (scrollTop) this.modalCard.scrollTop = scrollTop;
+      return;
+    }
+
+    const backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop';
+    if (options?.backdropId) backdrop.id = options.backdropId;
+
+    const card = document.createElement('div');
+    card.className = className;
+    if (options?.animate !== false) card.classList.add('is-entering');
+    if (options?.cardStyle) card.style.cssText = options.cardStyle;
+    card.innerHTML = content;
+    backdrop.append(card);
+    this.root.replaceChildren(backdrop);
+    this.modalKey = key;
+    this.modalCard = card;
   }
 
   // =========================================================================
@@ -406,8 +473,9 @@ export class ModalManager {
     if (prop.level > minLevel) {
       return { ok: false, reason: 'Build evenly across the district!' };
     }
-    if (me.cash < tile.houseCost) {
-      return { ok: false, reason: `Need ${CURRENCY_SYMBOL}${tile.houseCost} to upgrade.` };
+    const cost = getEffectivePrice(state, me, tile.houseCost);
+    if (me.cash < cost) {
+      return { ok: false, reason: `Need ${CURRENCY_SYMBOL}${cost} to upgrade.` };
     }
     return { ok: true };
   }
@@ -473,7 +541,7 @@ export class ModalManager {
     const prop = state.properties[tile.index];
     const me = state.players.find((p) => p.id === playerId);
     if (!prop || !me || prop.ownerId !== playerId || !prop.mortgaged) return { ok: false };
-    const cost = Math.ceil(tile.mortgageValue * 1.1);
+    const cost = getUnmortgageCost(state, me, tile);
     if (me.cash < cost)
       return { ok: false, reason: `Need ${CURRENCY_SYMBOL}${cost} to unmortgage.` };
     return { ok: true };
@@ -488,17 +556,6 @@ export class ModalManager {
     );
   }
 
-  private computeNetWorth(state: GameState, player: PlayerState): number {
-    let total = player.cash;
-    for (const prop of Object.values(state.properties)) {
-      if (prop.ownerId !== player.id) continue;
-      const tile = getTile(prop.tileIndex);
-      total += prop.mortgaged ? (tile.mortgageValue ?? 0) : (tile.price ?? 0);
-      total += Math.floor((tile.houseCost ?? 0) * 0.5) * prop.level;
-    }
-    return total;
-  }
-
   // =========================================================================
   // 1. Tile / Deed Card Modal
   // =========================================================================
@@ -509,12 +566,14 @@ export class ModalManager {
     const owner = prop?.ownerId ? (state.players.find((p) => p.id === prop.ownerId) ?? null) : null;
     const isMyTurn = state.turnOrder[state.currentTurnIndex] === playerId;
     const me = state.players.find((p) => p.id === playerId) ?? null;
+    const key = `tile:${tileIndex}`;
 
     if (!isOwnableTile(tile)) {
       const specialInfo = this.getSpecialTileDescription(state, tile);
-      this.root.innerHTML = `
-        <div class="modal-backdrop" id="modal-backdrop">
-          <div class="modal-card deed-card">
+      this.setModalContent(
+        key,
+        'modal-card deed-card',
+        `
             <button type="button" class="modal-close-btn" id="modal-close">✕</button>
             <div class="deed-header" style="background: #fef3c7;">
               <div class="deed-district">${escapeHtml(tile.type.toUpperCase())}</div>
@@ -526,9 +585,9 @@ export class ModalManager {
             <div class="deed-actions">
               <button type="button" class="btn btn-gold" id="modal-ok-btn">Got It!</button>
             </div>
-          </div>
-        </div>
-      `;
+      `,
+        { backdropId: 'modal-backdrop' },
+      );
       this.bindBackdropClose();
       this.root
         .querySelector('#modal-ok-btn')
@@ -552,39 +611,44 @@ export class ModalManager {
     const hasMonopoly = Boolean(
       owner && tile.colorGroup && this.ownsFullGroup(state, owner.id, tile.colorGroup),
     );
+    const startingCash = state.settings.startingCash;
 
     let rentTableHtml = '';
     if (tile.type === 'property' && tile.rent) {
       const rows = [
         {
           label: 'Base Rent',
-          val: `${CURRENCY_SYMBOL}${tile.rent[0]}`,
+          val: `${CURRENCY_SYMBOL}${balanceRent(startingCash, tile.rent[0])}`,
           active: level === 0 && !hasMonopoly,
         },
         {
           label: 'Full District (2×)',
-          val: `${CURRENCY_SYMBOL}${tile.rent[0] * 2}`,
+          val: `${CURRENCY_SYMBOL}${balanceRent(startingCash, tile.rent[0] * 2)}`,
           active: level === 0 && hasMonopoly,
         },
-        { label: '🥙 1 Pita Basta', val: `${CURRENCY_SYMBOL}${tile.rent[1]}`, active: level === 1 },
+        {
+          label: '🥙 1 Pita Basta',
+          val: `${CURRENCY_SYMBOL}${balanceRent(startingCash, tile.rent[1])}`,
+          active: level === 1,
+        },
         {
           label: '🥙🥙 2 Pita Bastas',
-          val: `${CURRENCY_SYMBOL}${tile.rent[2]}`,
+          val: `${CURRENCY_SYMBOL}${balanceRent(startingCash, tile.rent[2])}`,
           active: level === 2,
         },
         {
           label: '🥙🥙🥙 3 Pita Bastas',
-          val: `${CURRENCY_SYMBOL}${tile.rent[3]}`,
+          val: `${CURRENCY_SYMBOL}${balanceRent(startingCash, tile.rent[3])}`,
           active: level === 3,
         },
         {
           label: '🥙🥙🥙🥙 4 Pita Bastas',
-          val: `${CURRENCY_SYMBOL}${tile.rent[4]}`,
+          val: `${CURRENCY_SYMBOL}${balanceRent(startingCash, tile.rent[4])}`,
           active: level === 4,
         },
         {
           label: '👑 Shipudiya Palace',
-          val: `${CURRENCY_SYMBOL}${tile.rent[5]}`,
+          val: `${CURRENCY_SYMBOL}${balanceRent(startingCash, tile.rent[5])}`,
           active: level === 5,
         },
       ];
@@ -612,7 +676,7 @@ export class ModalManager {
             .map(
               (n) => `<tr class="${ownedHubs === n && !prop?.mortgaged ? 'is-current-rent' : ''}">
                 <td>🛵 ${n} Transit/Delivery Hub${n > 1 ? 's' : ''} Owned</td>
-                <td>${CURRENCY_SYMBOL}${25 * 2 ** (n - 1)}</td>
+                <td>${CURRENCY_SYMBOL}${balanceRent(startingCash, 25 * 2 ** (n - 1))}</td>
               </tr>`,
             )
             .join('')}
@@ -651,7 +715,7 @@ export class ModalManager {
       state.pendingTileIndex === tileIndex &&
       me
     ) {
-      const price = tile.price ?? 0;
+      const price = getEffectivePrice(state, me, tile.price ?? 0, true);
       actionButtons.push(`
         <button type="button" class="btn btn-primary" id="deed-buy" ${me.cash >= price ? '' : 'disabled'}>
           🛒 Buy (${CURRENCY_SYMBOL}${price})
@@ -671,7 +735,7 @@ export class ModalManager {
       if (tile.type === 'property' && tile.houseCost) {
         actionButtons.push(`
           <button type="button" class="btn btn-primary btn-sm" id="deed-build" ${buildCheck.ok ? '' : `disabled title="${escapeHtml(buildCheck.reason ?? '')}"`}>
-            🏗️ Build (${CURRENCY_SYMBOL}${tile.houseCost})
+            🏗 Build (${CURRENCY_SYMBOL}${getEffectivePrice(state, owner, tile.houseCost)})
           </button>
         `);
         if (level > 0) {
@@ -685,11 +749,11 @@ export class ModalManager {
       if (!prop?.mortgaged) {
         actionButtons.push(`
           <button type="button" class="btn btn-paprika btn-sm" id="deed-mortgage" ${mortCheck.ok ? '' : `disabled title="${escapeHtml(mortCheck.reason ?? '')}"`}>
-            🏦 Mortgage (+${CURRENCY_SYMBOL}${tile.mortgageValue ?? 0})
+            🏦 Mortgage (+${CURRENCY_SYMBOL}${mortgagePrincipal(tile)})
           </button>
         `);
       } else {
-        const unmortCost = Math.ceil((tile.mortgageValue ?? 0) * 1.1);
+        const unmortCost = getUnmortgageCost(state, owner, tile);
         actionButtons.push(`
           <button type="button" class="btn btn-teal btn-sm" id="deed-unmortgage" ${unmortCheck.ok ? '' : `disabled title="${escapeHtml(unmortCheck.reason ?? '')}"`}>
             🔓 Unmortgage (-${CURRENCY_SYMBOL}${unmortCost})
@@ -698,9 +762,10 @@ export class ModalManager {
       }
     }
 
-    this.root.innerHTML = `
-      <div class="modal-backdrop" id="modal-backdrop">
-        <div class="modal-card deed-card">
+    this.setModalContent(
+      key,
+      'modal-card deed-card',
+      `
           <button type="button" class="modal-close-btn" id="modal-close">✕</button>
           <div class="deed-header" style="background: ${headerBg}; color: ${headerFg};">
             <div class="deed-district">${escapeHtml(districtLabel)}</div>
@@ -710,19 +775,20 @@ export class ModalManager {
           ${ownerBanner}
 
           <div class="deed-price-row">
-            <span>🏷️ Price: ${CURRENCY_SYMBOL}${tile.price ?? 0}</span>
+            <span>🏷 List price: ${CURRENCY_SYMBOL}${tile.price ?? 0}</span>
             ${tile.houseCost ? `<span>🏗️ Basta: ${CURRENCY_SYMBOL}${tile.houseCost}</span>` : ''}
             <span>🏦 Mortgage: ${CURRENCY_SYMBOL}${tile.mortgageValue ?? 0}</span>
           </div>
 
           ${rentTableHtml}
+          <p style="font-size:0.78rem;">Standard rent. Boons, Heat and cards may modify it; high charges are reduced.</p>
 
           <div class="deed-actions">
             ${actionButtons.join('')}
           </div>
-        </div>
-      </div>
-    `;
+    `,
+      { backdropId: 'modal-backdrop' },
+    );
 
     this.bindBackdropClose();
     this.root.querySelector('#deed-buy')?.addEventListener('click', () => {
@@ -762,7 +828,7 @@ export class ModalManager {
       case 'goToJail':
         return `Misrad HaBriut Inspector caught your grill! Go straight to Audit without collecting ${CURRENCY_SYMBOL}200 at Tahana Merkazit.`;
       case 'tax':
-        return `Pay ${CURRENCY_SYMBOL}${tile.taxAmount ?? 0} kitchen fee${state.settings.freeParkingPot ? ' (goes into the Amba Pot!)' : ''}.`;
+        return `Base kitchen fee: ${CURRENCY_SYMBOL}${tile.taxAmount ?? 0}${state.settings.freeParkingPot ? ' (paid taxes fund the capped Amba Pot)' : ''}.`;
       case 'chance':
         return 'Draw a spicy Amba Rush card when you land here!';
       case 'community':
@@ -779,6 +845,7 @@ export class ModalManager {
   private renderAuctionModal(state: GameState, playerId: string): void {
     const auction = state.auction;
     if (!auction) return;
+    const key = `auction:${state.turnNumber}:${auction.tileIndex}`;
 
     const renderKey = [
       auction.tileIndex,
@@ -788,7 +855,7 @@ export class ModalManager {
       auction.endsAt,
     ].join('|');
 
-    if (this.lastAuctionRenderKey === renderKey && this.root.querySelector('#auction-timer-fill')) {
+    if (this.modalKey === key && this.lastAuctionRenderKey === renderKey) {
       this.updateAuctionTimerUI(auction.endsAt);
       this.ensureAuctionTicker();
       return;
@@ -830,10 +897,10 @@ export class ModalManager {
       })
       .join('');
 
-    const previousScroll = this.root.querySelector<HTMLElement>('.auction-card')?.scrollTop ?? 0;
-    this.root.innerHTML = `
-      <div class="modal-backdrop">
-        <div class="modal-card auction-card">
+    this.setModalContent(
+      key,
+      'modal-card auction-card',
+      `
           <div class="deed-header" style="background: ${headerBg}; color: ${headerFg}; padding: 12px 16px;">
             <div class="deed-district">🔨 LIVE KITCHEN AUCTION</div>
             <h2 class="deed-title">${escapeHtml(tile.name)} (List ${CURRENCY_SYMBOL}${tile.price ?? 0})</h2>
@@ -919,14 +986,8 @@ export class ModalManager {
             ✋ PASS AUCTION
           </button>
           </div>
-        </div>
-      </div>
-    `;
-
-    if (previousScroll) {
-      const card = this.root.querySelector<HTMLElement>('.auction-card');
-      if (card) card.scrollTop = previousScroll;
-    }
+    `,
+    );
 
     for (const btn of this.root.querySelectorAll<HTMLButtonElement>('[data-quick-bid]')) {
       btn.addEventListener('click', () => {
@@ -992,7 +1053,9 @@ export class ModalManager {
       ownedByEffect.set(b.effectId, b);
     }
 
-    const heatRentBonusPct = Math.max(0, Math.round((state.heatLevel - 1) * HEAT_RENT_STEP * 100));
+    const heatRentBonusPct = HEAT_PERCENT_FORMAT.format(
+      Math.max(0, state.heatLevel - 1) * HEAT_RENT_STEP,
+    );
     const cardsHtml = pending.choices
       .map((boon) => {
         const god = BOON_GODS[boon.godId];
@@ -1042,9 +1105,11 @@ export class ModalManager {
       })
       .join('');
 
-    this.root.innerHTML = `
-      <div class="modal-backdrop">
-        <div class="modal-card modal-card-boons">
+    const key = `boon-selection:${state.turnNumber}:${pending.playerId}:${pending.reason}`;
+    this.setModalContent(
+      key,
+      'modal-card modal-card-boons',
+      `
           <div class="boon-modal-header">
             <div class="boon-modal-kicker">⚡ OLYMPUS OF THE SHUK • CHOOSE 1 OF 3 BOONS</div>
             <h2 class="boon-modal-title">CHOOSE YOUR SHAWARMA BLESSING</h2>
@@ -1052,9 +1117,9 @@ export class ModalManager {
               <span class="boon-reason-pill">✨ ${escapeHtml(pending.reason)}</span>
               <span
                 class="boon-heat-badge"
-                title="+${heatRentBonusPct}% global rent from Hafla Heat"
+                title="+${heatRentBonusPct} global rent from Hafla Heat"
               >
-                🔥 Heat Lv.${state.heatLevel} (+${heatRentBonusPct}% Rent)
+                🔥 Heat Lv.${state.heatLevel} (+${heatRentBonusPct} Rent)
               </span>
               ${
                 state.activeMutator
@@ -1081,9 +1146,8 @@ export class ModalManager {
               🎲 Reroll Boons (${pending.rerollsLeft} left)
             </button>
           </div>
-        </div>
-      </div>
-    `;
+    `,
+    );
 
     for (const cardBtn of this.root.querySelectorAll<HTMLButtonElement>('[data-boon-id]')) {
       cardBtn.addEventListener('click', () => {
@@ -1108,7 +1172,9 @@ export class ModalManager {
       state.players[0];
     if (!target) return;
 
-    const heatRentBonusPct = Math.max(0, Math.round((state.heatLevel - 1) * HEAT_RENT_STEP * 100));
+    const heatRentBonusPct = HEAT_PERCENT_FORMAT.format(
+      Math.max(0, state.heatLevel - 1) * HEAT_RENT_STEP,
+    );
     const playerTabsHtml = state.players
       .map((p) => {
         const piece = PIECE_CATALOG.find((x) => x.id === p.piece) ?? PIECE_CATALOG[0];
@@ -1180,7 +1246,7 @@ export class ModalManager {
       ? `<div class="boons-mutator-banner">
           <div>
             <div style="font-family:var(--font-display);font-weight:900;font-size:1rem;color:#fde047;">
-              🔥 Hafla Heat Lv.${state.heatLevel} (+${heatRentBonusPct}% Global Rent)
+              🔥 Hafla Heat Lv.${state.heatLevel} (+${heatRentBonusPct} Global Rent)
             </div>
             ${
               state.activeMutator
@@ -1198,9 +1264,10 @@ export class ModalManager {
         </div>`
       : '';
 
-    this.root.innerHTML = `
-      <div class="modal-backdrop" id="modal-backdrop">
-        <div class="modal-card modal-card-wide boons-inspector-card">
+    this.setModalContent(
+      'boons-inspector',
+      'modal-card modal-card-wide boons-inspector-card',
+      `
           <button type="button" class="modal-close-btn" id="modal-close">✕</button>
           <h2 style="font-family:var(--font-display);margin:0 0 6px;">
             ✨ Olympus Builds &amp; Hafla Heat
@@ -1209,9 +1276,9 @@ export class ModalManager {
           <div class="boons-player-tabs">${playerTabsHtml}</div>
           ${synergiesHtml ? `<div class="boons-synergy-row">${synergiesHtml}</div>` : ''}
           ${boonsListHtml}
-        </div>
-      </div>
-    `;
+    `,
+      { backdropId: 'modal-backdrop' },
+    );
 
     this.bindBackdropClose();
     for (const tabBtn of this.root.querySelectorAll<HTMLButtonElement>('[data-boon-tab]')) {
@@ -1232,13 +1299,17 @@ export class ModalManager {
   private renderCardRevealModal(state: GameState): void {
     const activeCard = state.lastCard;
     if (!activeCard) return;
+    const key = `card:${activeCard.drawnAt}`;
+    if (this.modalKey === key) return;
 
     const drawer = state.players.find((p) => p.id === activeCard.playerId);
     const isChance = activeCard.card.deck === 'chance';
 
-    this.root.innerHTML = `
-      <div class="modal-backdrop" id="card-backdrop">
-        <div class="modal-card card-reveal ${isChance ? 'deck-chance' : 'deck-community'}">
+    const deckClass = isChance ? 'deck-chance' : 'deck-community';
+    this.setModalContent(
+      key,
+      `modal-card card-reveal ${deckClass}`,
+      `
           <div class="card-deck-banner" style="background: ${isChance ? '#f59e0b' : '#0ea5e9'}; color: #fff;">
             ${isChance ? '🥭 AMBA RUSH' : "👵 SAVTA'S SECRET"}
           </div>
@@ -1254,9 +1325,10 @@ export class ModalManager {
           <button type="button" class="btn btn-gold btn-lg" id="btn-dismiss-card">
             ✨ Got It!
           </button>
-        </div>
-      </div>
-    `;
+    `,
+      { backdropId: 'card-backdrop', animate: this.lastFlippedCardAt !== activeCard.drawnAt },
+    );
+    this.lastFlippedCardAt = activeCard.drawnAt;
 
     const dismiss = () => {
       this.dismissedCardAt = activeCard.drawnAt;
@@ -1290,9 +1362,10 @@ export class ModalManager {
             })
             .join('');
 
-    this.root.innerHTML = `
-      <div class="modal-backdrop">
-        <div class="modal-card modal-card-wide" style="max-width: 580px;">
+    this.setModalContent(
+      `trade-offer:${trade.id}`,
+      'modal-card modal-card-wide',
+      `
           <h2 style="font-family:var(--font-display);margin:0 0 4px;text-align:center;">
             🤝 Kitchen Trade Proposal
           </h2>
@@ -1327,9 +1400,9 @@ export class ModalManager {
                 : `<button type="button" class="btn btn-paprika" id="trade-cancel">❌ Cancel Offer</button>`
             }
           </div>
-        </div>
-      </div>
-    `;
+    `,
+      { cardStyle: 'max-width: 580px;' },
+    );
 
     this.root.querySelector('#trade-accept')?.addEventListener('click', () => {
       this.callbacks.onRespondTrade(trade.id, true);
@@ -1404,9 +1477,10 @@ export class ModalManager {
         .join('');
     };
 
-    this.root.innerHTML = `
-      <div class="modal-backdrop" id="modal-backdrop">
-        <div class="modal-card modal-card-wide">
+    this.setModalContent(
+      'trade-composer',
+      'modal-card modal-card-wide',
+      `
           <button type="button" class="modal-close-btn" id="modal-close">✕</button>
           <h2 style="font-family:var(--font-display);margin:0 0 10px;">🤝 Propose Kitchen Trade</h2>
 
@@ -1464,9 +1538,9 @@ export class ModalManager {
             </button>
             <button type="button" class="btn btn-cream" id="btn-cancel-compose">Cancel</button>
           </div>
-        </div>
-      </div>
-    `;
+    `,
+      { backdropId: 'modal-backdrop' },
+    );
 
     this.bindBackdropClose();
     this.root.querySelector('#btn-cancel-compose')?.addEventListener('click', () => {
@@ -1567,6 +1641,7 @@ export class ModalManager {
   // =========================================================================
 
   private renderPortfolioModal(state: GameState, playerId: string): void {
+    const me = state.players.find((player) => player.id === playerId)!;
     const owned = Object.values(state.properties)
       .filter((p) => p.ownerId === playerId)
       .sort((a, b) => a.tileIndex - b.tileIndex);
@@ -1606,21 +1681,21 @@ export class ModalManager {
                         ${escapeHtml(tile.name)}
                       </div>
                       <div style="font-size:0.78rem;font-weight:800;color:var(--espresso-soft);margin-top:2px;">
-                        ${levelText} · Value ${CURRENCY_SYMBOL}${tile.price ?? 0}
+                        ${levelText} · Equity ${CURRENCY_SYMBOL}${propertyEquity(tile, prop)}
                       </div>
                     </div>
                     <div style="display:flex;flex-wrap:wrap;gap:5px;">
                       <button type="button" class="btn btn-cream btn-sm" data-port-inspect="${tile.index}">🔍</button>
                       ${
                         tile.type === 'property' && tile.houseCost
-                          ? `<button type="button" class="btn btn-primary btn-sm" data-port-build="${tile.index}" ${buildCheck.ok ? '' : 'disabled'}>+${CURRENCY_SYMBOL}${tile.houseCost} 🏗️</button>
+                          ? `<button type="button" class="btn btn-primary btn-sm" data-port-build="${tile.index}" ${buildCheck.ok ? '' : 'disabled'}>${CURRENCY_SYMBOL}${getEffectivePrice(state, me, tile.houseCost)} 🏗</button>
                              ${prop.level > 0 ? `<button type="button" class="btn btn-gold btn-sm" data-port-sell="${tile.index}" ${sellCheck.ok ? '' : 'disabled'}>Sell</button>` : ''}`
                           : ''
                       }
                       ${
                         !prop.mortgaged
-                          ? `<button type="button" class="btn btn-paprika btn-sm" data-port-mort="${tile.index}" ${mortCheck.ok ? '' : 'disabled'}>Mort +${CURRENCY_SYMBOL}${tile.mortgageValue ?? 0}</button>`
-                          : `<button type="button" class="btn btn-teal btn-sm" data-port-unmort="${tile.index}" ${unmortCheck.ok ? '' : 'disabled'}>Unmort</button>`
+                          ? `<button type="button" class="btn btn-paprika btn-sm" data-port-mort="${tile.index}" ${mortCheck.ok ? '' : 'disabled'}>Mort +${CURRENCY_SYMBOL}${mortgagePrincipal(tile)}</button>`
+                          : `<button type="button" class="btn btn-teal btn-sm" data-port-unmort="${tile.index}" ${unmortCheck.ok ? '' : 'disabled'}>Unmort −${CURRENCY_SYMBOL}${getUnmortgageCost(state, me, tile)}</button>`
                       }
                     </div>
                   </div>
@@ -1629,18 +1704,19 @@ export class ModalManager {
               .join('')}
           </div>`;
 
-    this.root.innerHTML = `
-      <div class="modal-backdrop" id="modal-backdrop">
-        <div class="modal-card modal-card-wide">
+    this.setModalContent(
+      'portfolio',
+      'modal-card modal-card-wide',
+      `
           <button type="button" class="modal-close-btn" id="modal-close">✕</button>
           <h2 style="font-family:var(--font-display);margin:0 0 4px;">🏪 Your Shawarma Empire (${owned.length})</h2>
           <p style="margin:0;font-size:0.86rem;font-weight:800;color:var(--espresso-soft);">
             Own every tile in a color district to double base rent and build Pita Bastas up to a Shipudiya Palace!
           </p>
           ${cardsHtml}
-        </div>
-      </div>
-    `;
+    `,
+      { backdropId: 'modal-backdrop' },
+    );
 
     this.bindBackdropClose();
     const portfolioActions: Array<[string, keyof DOMStringMap, (idx: number) => void]> = [
@@ -1665,59 +1741,58 @@ export class ModalManager {
   // =========================================================================
 
   private renderVictoryModal(state: GameState): void {
-    const winner = state.players.find((p) => p.id === state.winnerId) ?? null;
-    const winnerPiece = winner
-      ? (PIECE_CATALOG.find((x) => x.id === winner.piece) ?? PIECE_CATALOG[0])
-      : PIECE_CATALOG[0];
+    const rows: string[] = [];
+    const winners: string[] = [];
+    const renderRow = (player: PlayerState, rank: number | null, netWorth: number | null) => {
+      const piece = PIECE_CATALOG.find((x) => x.id === player.piece) ?? PIECE_CATALOG[0];
+      return `
+        <div class="victory-row ${rank === 1 ? 'is-winner' : ''}">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span>${rank === null ? '—' : `#${rank}`}</span>
+            <span>${piece.emoji}</span>
+            <span>${escapeHtml(player.name)}</span>
+          </div>
+          <span>${netWorth === null ? 'Bankrupt' : `${CURRENCY_SYMBOL}${netWorth.toLocaleString()}`}</span>
+        </div>
+      `;
+    };
+    let rank = 0;
+    let previousNetWorth: number | null = null;
+    for (const [index, { playerId, netWorth }] of (state.finalStandings ?? []).entries()) {
+      if (netWorth !== previousNetWorth) rank = index + 1;
+      previousNetWorth = netWorth;
+      const player = state.players.find((p) => p.id === playerId);
+      if (!player) continue;
+      if (rank === 1) winners.push(escapeHtml(player.name));
+      rows.push(renderRow(player, rank, netWorth));
+    }
+    for (const player of state.players) {
+      if (player.bankrupt) rows.push(renderRow(player, null, null));
+    }
+    const title = winners.length > 1 ? 'SHAWARMA WARS CO-CHAMPIONS!' : 'SHAWARMA WARS CHAMPION!';
+    const winnerSummary =
+      winners.length === 1
+        ? `${winners[0]} conquers Israel's Shawarma Empire!`
+        : `${winners.join(' &amp; ')} share the Shawarmoly title!`;
 
-    const ranked = [...state.players]
-      .map((p) => ({
-        player: p,
-        netWorth: p.bankrupt ? 0 : this.computeNetWorth(state, p),
-      }))
-      .sort((a, b) => {
-        if (a.player.id === state.winnerId) return -1;
-        if (b.player.id === state.winnerId) return 1;
-        if (a.player.bankrupt !== b.player.bankrupt) return a.player.bankrupt ? 1 : -1;
-        return b.netWorth - a.netWorth;
-      });
-
-    this.root.innerHTML = `
-      <div class="modal-backdrop">
-        <div class="modal-card" style="text-align: center; max-width: 500px;">
+    this.setModalContent(
+      'victory',
+      'modal-card',
+      `
           <div class="victory-crown">👑</div>
           <h2 style="font-family:var(--font-display);font-size:1.75rem;margin:6px 0 4px;">
-            SHAWARMA WARS CHAMPION!
+            ${winners.length ? title : 'GAME COMPLETE!'}
           </h2>
-          <p style="margin:0 0 14px;font-weight:900;font-size:1.08rem;color:var(--saffron-dark);">
-            ${winner ? `${winnerPiece.emoji} ${escapeHtml(winner.name)} conquers Israel's Shawarma Empire!` : 'Game Complete!'}
-          </p>
-
-          <div class="victory-board">
-            ${ranked
-              .map(({ player, netWorth }, i) => {
-                const piece = PIECE_CATALOG.find((x) => x.id === player.piece) ?? PIECE_CATALOG[0];
-                const isWinner = player.id === state.winnerId;
-                return `
-                  <div class="victory-row ${isWinner ? 'is-winner' : ''}">
-                    <div style="display:flex;align-items:center;gap:8px;">
-                      <span>#${i + 1}</span>
-                      <span>${piece.emoji}</span>
-                      <span>${escapeHtml(player.name)}</span>
-                    </div>
-                    <span>${player.bankrupt ? 'Bankrupt' : `${CURRENCY_SYMBOL}${netWorth.toLocaleString()}`}</span>
-                  </div>
-                `;
-              })
-              .join('')}
-          </div>
+          ${winners.length ? `<p style="margin:0 0 8px;font-weight:900;font-size:1.08rem;color:var(--saffron-dark);">${winnerSummary}</p>` : ''}
+          ${state.finishReason ? `<p style="margin:0;font-weight:800;">${FINISH_SUMMARIES[state.finishReason]}</p>` : ''}
+          <div class="victory-board">${rows.join('')}</div>
 
           <button type="button" class="btn btn-primary btn-lg" id="btn-victory-lobby" style="width: 100%;">
             🏠 Back to Kitchen Lobby
           </button>
-        </div>
-      </div>
-    `;
+    `,
+      { cardStyle: 'text-align: center; max-width: 500px;' },
+    );
 
     this.root.querySelector('#btn-victory-lobby')?.addEventListener('click', () => {
       this.callbacks.onBackToLobby();
@@ -1729,18 +1804,22 @@ export class ModalManager {
   // =========================================================================
 
   private renderHelpModal(): void {
-    this.root.innerHTML = `
-      <div class="modal-backdrop" id="modal-backdrop">
-        <div class="modal-card">
+    if (this.modalKey === 'help') return;
+    this.setModalContent(
+      'help',
+      'modal-card',
+      `
           <button type="button" class="modal-close-btn" id="modal-close">✕</button>
           <h2 style="font-family:var(--font-display);margin:0 0 10px;">📖 Shawarmoly: Israel 90s Chef Guide</h2>
           <div style="display:flex;flex-direction:column;gap:9px;font-size:0.9rem;font-weight:700;line-height:1.4;">
-            <div>🥙 <strong>Goal:</strong> Buy iconic Israeli Shawarma spots, build Pita Bastas (1–4) and Shipudiya Palaces (5), and outlast rival chefs! Collect ${CURRENCY_SYMBOL}200 passing Tahana Merkazit (GO).</div>
+            <div>🥙 <strong>Goal:</strong> Buy iconic Israeli Shawarma spots, build Pita Bastas (1–4) and Shipudiya Palaces (5), and collect ${CURRENCY_SYMBOL}200 passing Tahana Merkazit (GO).</div>
+            <div>🏆 <strong>Winning:</strong> The last chef standing wins immediately. Otherwise, the match ends after ${MAX_GAME_ROUNDS} rounds or ${MATCH_DURATION_MS / 60_000} minutes, whichever comes first. Highest net worth wins: cash + property values + half the cost of upgrades − mortgage principal − unpaid debt. Exact ties share victory.</div>
             <div>🥭 <strong>Amba Rush &amp; Savta's Secret:</strong> Land on special spaces for 90s Israel nostalgia twists, windfalls, or surprise kitchen fees.</div>
             <div>🔨 <strong>Auctions:</strong> Decline to buy any unowned tile and it goes straight to a live multiplayer auction!</div>
             <div>🎲 <strong>Doubles &amp; Misrad HaBriut:</strong> Roll doubles for a bonus roll—but 3 doubles in a row sends you straight to Misrad HaBriut (Audit)!</div>
             <div>🤝 <strong>Trading &amp; Mortgaging:</strong> Trade tiles, ${CURRENCY_SYMBOL} cash, and Clean Audit Passes anytime, or mortgage unimproved tiles if cash runs low.</div>
-            <div>🍟 <strong>Free Amba &amp; Chips Pot:</strong> When enabled, kitchen taxes fill the Amba Pot; land on Free Amba &amp; Chips to scoop it all!</div>
+            <div>🍟 <strong>Free Amba &amp; Chips Pot:</strong> When enabled, paid kitchen taxes fill the Amba Pot up to ${CURRENCY_SYMBOL}${FREE_PARKING_POT_CAP}. Land on Free Amba &amp; Chips to scoop it.</div>
+            <div>⚔ <strong>Showdowns:</strong> A passing or landing encounter can pause the board for a duel. The loser pays up to the shown stake, limited by cash on hand. No cash is exchanged on a tie.</div>
             <div>⚡ <strong>Hades Roguelike Mode:</strong> Claim Shawarma God Boons at start &amp; every lap, spend <strong>Fated Dashes</strong> to reroll dice, and adapt to escalating <strong>Hafla Heat</strong> mutators!</div>
             <div style="padding:10px;border-radius:14px;background:var(--toum);border:2px solid var(--espresso);">
               <strong>Controls:</strong><br/>
@@ -1758,9 +1837,9 @@ export class ModalManager {
           <div class="deed-actions" style="margin-top:14px;">
             <button type="button" class="btn btn-gold" id="help-ok">Back to Kitchen</button>
           </div>
-        </div>
-      </div>
-    `;
+    `,
+      { backdropId: 'modal-backdrop' },
+    );
     this.bindBackdropClose();
     this.root.querySelector('#help-ok')?.addEventListener('click', () => this.dismissManualModal());
   }
@@ -1769,10 +1848,11 @@ export class ModalManager {
     this.root.querySelector('#modal-close')?.addEventListener('click', () => {
       this.dismissManualModal();
     });
-    this.root.querySelector('#modal-backdrop')?.addEventListener('click', (e) => {
-      if (e.target === e.currentTarget) {
-        this.dismissManualModal();
-      }
-    });
+    const backdrop = this.root.querySelector<HTMLElement>('#modal-backdrop');
+    if (backdrop) {
+      backdrop.onclick = (e) => {
+        if (e.target === e.currentTarget) this.dismissManualModal();
+      };
+    }
   }
 }

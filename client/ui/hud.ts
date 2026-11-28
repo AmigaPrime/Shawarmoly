@@ -5,8 +5,10 @@ import {
   CURRENCY_SYMBOL,
   HEAT_RENT_STEP,
   JAIL_BAIL,
+  MAX_GAME_ROUNDS,
   PIECE_CATALOG,
 } from '../../shared/constants';
+import { getEffectivePrice } from '../../shared/economy';
 import { getMinigameDefinition } from '../../shared/minigames';
 import type { GameState, PlayerState } from '../../shared/types';
 import type { CameraPreset } from '../three/sceneManager';
@@ -152,7 +154,10 @@ export class HudView {
         </div>`
       : '';
 
-    const heatRentBonusPct = Math.max(0, Math.round((state.heatLevel - 1) * HEAT_RENT_STEP * 100));
+    const heatRentBonusPct = Math.max(
+      0,
+      Math.round((state.heatLevel - 1) * HEAT_RENT_STEP * 1000) / 10,
+    );
     const mutatorTooltip = state.activeMutator
       ? `${state.activeMutator.name}: ${state.activeMutator.description} • +${heatRentBonusPct}% global rent`
       : `Hafla Heat Lv.${state.heatLevel} • +${heatRentBonusPct}% global rent`;
@@ -166,7 +171,9 @@ export class HudView {
           }
         </button>`
       : '';
+    const roundLabel = `Round ${state.roundNumber}/${MAX_GAME_ROUNDS}`;
     const mobileMenuInfo = [
+      roundLabel,
       state.settings.freeParkingPot
         ? `Amba pot ${CURRENCY_SYMBOL}${state.freeParkingPot.toLocaleString()}`
         : '',
@@ -292,6 +299,7 @@ export class HudView {
           ${visibleDice ? `<span class="hud-mobile-dice" role="img" aria-label="Dice total: ${visibleDice.total}">🎲 ${visibleDice.total}</span>` : ''}
         </div>
         <div class="hud-top-left">
+          <span class="hud-pill" title="The last surviving chef or the highest net worth at closing wins">${roundLabel}</span>
           <button type="button" class="btn btn-cream btn-sm" id="hud-copy-room" title="Copy Room Code / Invite Link">
             <span class="hud-room-icon" aria-hidden="true">🏷️</span>
             <span class="hud-room-label" aria-hidden="true">ROOM</span>
@@ -407,12 +415,15 @@ export class HudView {
       this.toastStackEl.firstElementChild?.remove();
     }
 
-    window.setTimeout(() => {
-      toast.style.transition = 'opacity 0.25s ease, transform 0.25s ease';
-      toast.style.opacity = '0';
-      toast.style.transform = 'translateY(-8px)';
-      window.setTimeout(() => toast.remove(), 260);
-    }, 3200);
+    window.setTimeout(
+      () => {
+        toast.style.transition = 'opacity 0.25s ease, transform 0.25s ease';
+        toast.style.opacity = '0';
+        toast.style.transform = 'translateY(-8px)';
+        window.setTimeout(() => toast.remove(), 260);
+      },
+      tone === 'card' || tone === 'win' || tone === 'danger' ? 8500 : 5200,
+    );
   }
 
   hide(): void {
@@ -446,7 +457,7 @@ export class HudView {
       const winner = state.players.find((p) => p.id === state.winnerId);
       return winner
         ? `👑 ${escapeHtml(winner.name)} rules the Shawarma Empire!`
-        : '👑 Match Finished!';
+        : '👑 Shared victory!';
     }
     if (state.phase === 'minigame' && state.minigame) {
       const challenger = state.players.find((p) => p.id === state.minigame?.challengerId);
@@ -482,8 +493,8 @@ export class HudView {
             : '🎯 Your Turn! Roll the dice!';
         case 'awaitingBuyDecision': {
           const tile = state.pendingTileIndex !== null ? getTile(state.pendingTileIndex) : null;
-          return tile
-            ? `🏪 Buy ${escapeHtml(tile.shortName)} for ${CURRENCY_SYMBOL}${tile.price ?? 0} or Auction?`
+          return tile && currentPlayer
+            ? `🏪 Buy ${escapeHtml(tile.shortName)} for ${CURRENCY_SYMBOL}${getEffectivePrice(state, currentPlayer, tile.price ?? 0, true)} or Auction?`
             : '🏪 Decide whether to Buy or Auction!';
         }
         case 'postRoll':
@@ -520,7 +531,7 @@ export class HudView {
     }
     if (state.status === 'finished') {
       const winner = state.players.find((p) => p.id === state.winnerId);
-      return winner ? `${escapeHtml(winner.name)} wins` : 'Match finished';
+      return winner ? `${escapeHtml(winner.name)} wins` : 'Shared victory';
     }
     switch (state.phase) {
       case 'minigame':
@@ -597,7 +608,7 @@ export class HudView {
 
     if (isMyTurn && state.phase === 'awaitingBuyDecision' && state.pendingTileIndex !== null) {
       const tile = getTile(state.pendingTileIndex);
-      const price = tile.price ?? 0;
+      const price = getEffectivePrice(state, me, tile.price ?? 0, true);
       buttons.push(`
         <button type="button" class="btn btn-primary btn-lg" id="dock-buy" ${me.cash >= price ? '' : 'disabled'}>
           ${actionLabel(`🛒 BUY (${CURRENCY_SYMBOL}${price})`, `Buy ${CURRENCY_SYMBOL}${price}`)}

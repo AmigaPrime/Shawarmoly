@@ -47,15 +47,49 @@ describe('Shawarma Mini-Game Catalog & Helpers', () => {
     );
   });
 
-  it('generates bot scores within 35%-78% of max for each game, deterministic with rng and random by default', () => {
-    for (const def of MINIGAME_CATALOG) {
-      const low = generateBotMinigameScore(def.id, () => 0);
-      const high = generateBotMinigameScore(def.id, () => 1);
-      expect(low).toBe(Math.round(def.maxScore * 0.35));
-      expect(high).toBe(Math.round(def.maxScore * 0.78));
-      const random = generateBotMinigameScore(def.id);
-      expect(random).toBeGreaterThanOrEqual(low);
-      expect(random).toBeLessThanOrEqual(high);
-    }
+  // Targets are attainable full-attempt examples, not measured skill percentiles.
+  const profiles = [
+    // 27 safe taps in 5.8s, or 32 for a fast carver.
+    { id: 'spit-carve', min: 12, middle: 20, max: 29, competent: 27, strong: 32 },
+    // Three clean orders; four orders with one mistake.
+    { id: 'laffa-builder', min: 8, middle: 20, max: 30, competent: 30, strong: 38 },
+    // Two good stops and a miss; three good stops.
+    { id: 'amba-pour', min: 12, middle: 24, max: 62, competent: 50, strong: 75 },
+    // Two Bambas and two pitas; eight Bambas on a suitable spawn seed.
+    { id: 'bamba-catch', min: 12, middle: 27, max: 34, competent: 34, strong: 40 },
+  ] as const;
+
+  for (const { id, min, middle, max, competent, strong } of profiles) {
+    it(`${id} has bounded bot scores and favors attainable mobile scores`, () => {
+      expect(generateBotMinigameScore(id, () => 0)).toBe(min);
+      expect(generateBotMinigameScore(id, () => 0.5)).toBe(middle);
+      expect(generateBotMinigameScore(id, () => 1)).toBe(max);
+      expect(max).toBeLessThan(strong);
+
+      let wins = 0;
+      const buckets = 20;
+      // Midpoint samples of the uniform RNG. Amba uses three independent
+      // draws, so cover the Cartesian product instead of repeating one roll.
+      const combinations = id === 'amba-pour' ? buckets ** 3 : buckets;
+      for (let sample = 0; sample < combinations; sample++) {
+        let digits = sample;
+        const score = generateBotMinigameScore(id, () => {
+          const roll = ((digits % buckets) + 0.5) / buckets;
+          digits = Math.floor(digits / buckets);
+          return roll;
+        });
+        expect(score).toBeGreaterThanOrEqual(min);
+        expect(score).toBeLessThanOrEqual(max);
+        if (competent > score) wins++;
+      }
+      expect(wins / combinations).toBeGreaterThanOrEqual(0.9);
+    });
+  }
+
+  it('scores Amba timing errors independently against each round speed', () => {
+    let round = 0;
+    const rolls = [0, 1, 1];
+    expect(generateBotMinigameScore('amba-pour', () => rolls[round++])).toBe(12 + 25 + 12);
+    expect(round).toBe(3);
   });
 });

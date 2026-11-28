@@ -71,11 +71,90 @@ export function clampMinigameScore(gameId: MinigameId, rawScore: number): number
   return Math.max(0, Math.min(maxScore, normalized));
 }
 
+// Ordered from low to high; each row is an equally likely outcome. These
+// counts assume a full attempt and are calibrated from mechanics, not playtest data.
+const BOT_CARVES: readonly (readonly [cleanSlices: number, burntSlices: number])[] = [
+  [16, 2],
+  [18, 2],
+  [19, 1],
+  [20, 1],
+  [21, 1],
+  [22, 1],
+  [24, 1],
+  [25, 1],
+  [26, 0],
+  [29, 0],
+];
+
+const BOT_LAFFAS: readonly (readonly [orders: number, mistakesAfterScoring: number])[] = [
+  [1, 1],
+  [1, 0],
+  [2, 2],
+  [2, 1],
+  [2, 1],
+  [2, 0],
+  [2, 0],
+  [3, 2],
+  [3, 1],
+  [3, 0],
+];
+
+const BOT_CATCHES: readonly (readonly [
+  bamba: number,
+  pitas: number,
+  auditsAfterScoring: number,
+])[] = [
+  [2, 1, 1],
+  [3, 1, 1],
+  [4, 0, 0],
+  [2, 1, 0],
+  [5, 0, 0],
+  [3, 1, 0],
+  [1, 2, 0],
+  [6, 0, 0],
+  [4, 1, 0],
+  [2, 2, 0],
+];
+
+function unitRoll(rng: () => number): number {
+  return Math.min(1, Math.max(0, rng())) || 0;
+}
+
+function pickBotOutcome<T>(outcomes: readonly T[], rng: () => number): T {
+  return outcomes[Math.min(outcomes.length - 1, Math.floor(unitRoll(rng) * outcomes.length))];
+}
+
+// Meter travel in percentage points per millisecond, matching the arena's
+// increasing speeds. Sample the absolute timing error independently per pita.
+const AMBA_TRAVEL_PER_MS = [0.095, 0.137, 0.179];
+
 export function generateBotMinigameScore(
   gameId: MinigameId,
   rng: () => number = Math.random,
 ): number {
-  const { maxScore } = getMinigameDefinition(gameId);
-  const ratio = 0.35 + rng() * 0.43;
-  return clampMinigameScore(gameId, maxScore * ratio);
+  switch (gameId) {
+    case 'spit-carve': {
+      // 7.5s less two 850ms burns: about 2.8–5 clean taps/s of safe time.
+      const [clean, burnt] = pickBotOutcome(BOT_CARVES, rng);
+      return clean - 2 * burnt;
+    }
+    case 'laffa-builder': {
+      // Read and enter 4 toppings per order: 4–12 correct picks across 9s.
+      const [orders, mistakes] = pickBotOutcome(BOT_LAFFAS, rng);
+      return 10 * orders - 2 * mistakes;
+    }
+    case 'amba-pour': {
+      let score = 0;
+      for (const speed of AMBA_TRAVEL_PER_MS) {
+        const errorMs = 170 - 105 * unitRoll(rng);
+        const miss = speed * errorMs;
+        // Even the fastest bot response misses the 4.5-point bullseye band.
+        score += miss <= 11 ? 25 : miss <= 20 ? 12 : 0;
+      }
+      return score;
+    }
+  }
+  // Of roughly 20 items that reach the basket in an 8.5s run, the bot catches 3–6.
+  const [bamba, pitas, audits] = pickBotOutcome(BOT_CATCHES, rng);
+  return 5 * bamba + 12 * pitas - 10 * audits;
 }

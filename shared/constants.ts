@@ -2,7 +2,7 @@ import type { ColorGroup, PieceDefinition } from './types.js';
 
 // Bump whenever GameState, PlayerState, PropertyState, or core rules change so
 // active Redis rooms and browser sessions reset cleanly instead of hitting stale schemas.
-export const GAME_SCHEMA_VERSION = 4;
+export const GAME_SCHEMA_VERSION = 5;
 
 export const CURRENCY_SYMBOL = '₪';
 
@@ -12,6 +12,12 @@ export const BOARD_SIZE = 40;
 
 export const DEFAULT_STARTING_CASH = 1500;
 export const PASS_GO_BONUS = 200;
+export const MAX_GAME_ROUNDS = 12;
+export const MATCH_DURATION_MS = 60 * 60 * 1000;
+export const FREE_PARKING_POT_CAP = PASS_GO_BONUS;
+export const MAX_PASSIVE_INCOME = 60;
+export const RENT_SOFT_CAP_RATIO = 0.3;
+export const RENT_HARD_CAP_RATIO = 0.65;
 
 export const JAIL_TILE_INDEX = 10;
 export const GO_TO_JAIL_TILE_INDEX = 30;
@@ -27,15 +33,23 @@ export const BOT_ACTION_DELAY_MS = 750;
 export const MAX_REROLL_TOKENS = 3;
 export const STARTING_REROLL_TOKENS = 1;
 export const BOON_REROLLS_PER_OFFER = 1;
-export const HEAT_RENT_STEP = 0.1;
+export const HEAT_RENT_STEP = 0.025;
 
-export const MINIGAME_BASE_STAKE = 100;
-export const MINIGAME_HEAT_STAKE_STEP = 20;
-export const MINIGAME_MAX_STAKE = 200;
-export const MINIGAME_TIE_BONUS = 40;
+export const HAFLA_VALUES = {
+  rushHour: 10,
+  ambaFlood: 40,
+  sherutStrike: 35,
+  haflaNight: 30,
+  auditBlitz: 25,
+  shukSale: 10,
+} as const;
+
+export const MINIGAME_BASE_STAKE = 25;
+export const MINIGAME_HEAT_STAKE_STEP = 5;
+export const MINIGAME_MAX_STAKE = 60;
 export const MINIGAME_SERVER_GRACE_MS = 6000;
 // Time for the dice, board hops, and versus intro before the game clock needs to start.
-export const MINIGAME_START_BUFFER_MS = 8000;
+export const MINIGAME_START_BUFFER_MS = 12_000;
 
 export const PIECE_CATALOG: readonly PieceDefinition[] = [
   { id: 'chef-hat', name: "Shani's Toque", color: '#ef4444', emoji: '👨‍🍳' },

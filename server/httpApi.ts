@@ -29,6 +29,7 @@ import {
   rerollBoons,
   rerollDice,
   resolveExpiredAuction,
+  resolveExpiredMatch,
   resolveExpiredMinigame,
   respondTrade,
   rollDice,
@@ -295,7 +296,7 @@ function applyLobbyOrEngineAction(
     }
 
     case 'startGame':
-      return startGame(state, playerId);
+      return startGame(state, playerId, undefined, now);
     case 'rollDice':
       return rollDice(state, playerId, undefined, undefined, undefined, now);
     case 'buyProperty':
@@ -394,46 +395,40 @@ function findPendingBotAction(state: GameState): { botId: string; action: Client
   return null;
 }
 
-function resolveExpiredTimersIfNeeded(
-  record: StoredRoomRecord,
-  now: number,
-): { changed: boolean; events: GameEvent[]; versionedEvents: VersionedEvent[] } {
+function recordTimerResult(record: StoredRoomRecord, result: EngineResult, now: number) {
+  record.state = result.state;
+  record.version += 1;
+  record.events = appendEvents(record.events, record.version, result.events);
+  record.updatedAt = now;
+  return {
+    events: result.events,
+    versionedEvents: tagEvents(record.version, result.events),
+  };
+}
+
+function closeExpiredMatch(record: StoredRoomRecord, now: number) {
+  const result = resolveExpiredMatch(record.state, now);
+  return result && recordTimerResult(record, result, now);
+}
+
+function resolveExpiredTimersIfNeeded(record: StoredRoomRecord, now: number) {
+  const closedMatch = closeExpiredMatch(record, now);
+  if (closedMatch) return closedMatch;
+
+  const { state } = record;
   if (
-    record.state.status === 'playing' &&
-    record.state.phase === 'auction' &&
-    record.state.auction &&
-    now >= record.state.auction.endsAt
+    state.status === 'playing' &&
+    state.phase === 'auction' &&
+    state.auction &&
+    now >= state.auction.endsAt
   ) {
-    const res = resolveExpiredAuction(record.state, now);
-    record.state = res.state;
-    record.version += 1;
-    record.events = appendEvents(record.events, record.version, res.events);
-    record.updatedAt = now;
-    return {
-      changed: true,
-      events: res.events,
-      versionedEvents: tagEvents(record.version, res.events),
-    };
+    return recordTimerResult(record, resolveExpiredAuction(state, now), now);
   }
-  if (
-    record.state.status === 'playing' &&
-    record.state.phase === 'minigame' &&
-    record.state.minigame
-  ) {
-    const res = resolveExpiredMinigame(record.state, now);
-    if (!res.error) {
-      record.state = res.state;
-      record.version += 1;
-      record.events = appendEvents(record.events, record.version, res.events);
-      record.updatedAt = now;
-      return {
-        changed: true,
-        events: res.events,
-        versionedEvents: tagEvents(record.version, res.events),
-      };
-    }
+  if (state.status === 'playing' && state.phase === 'minigame' && state.minigame) {
+    const result = resolveExpiredMinigame(state, now);
+    if (!result.error) return recordTimerResult(record, result, now);
   }
-  return { changed: false, events: [], versionedEvents: [] };
+  return null;
 }
 
 async function handleAction(
@@ -468,10 +463,10 @@ async function applyActionRequest(
   botDelayMs: number,
 ): Promise<void> {
   const store = getRoomStore();
-  const now = Date.now();
 
   if (msg.type === 'createRoom') {
     const roomCode = await generateUniqueRoomCode();
+    const now = Date.now();
     const playerId = crypto.randomUUID();
     const reconnectToken = crypto.randomUUID();
     const piece = findAvailablePiece([], msg.piece);
@@ -518,6 +513,7 @@ async function applyActionRequest(
       return;
     }
 
+    const now = Date.now();
     const token = msg.reconnectToken !== undefined ? msg.reconnectToken : body.reconnectToken;
     if (token !== undefined) {
       const existingPlayerId =
@@ -530,6 +526,7 @@ async function applyActionRequest(
 
       existingPlayer.connected = true;
       record.lastSeen[existingPlayer.id] = now;
+      const closedMatch = closeExpiredMatch(record, now);
       record.version += 1;
       record.updatedAt = now;
       await saveRoom(store, roomCode, record);
@@ -538,13 +535,15 @@ async function applyActionRequest(
         joined: { roomCode, playerId: existingPlayer.id, reconnectToken: token },
         version: record.version,
         state: record.state,
-        events: [],
-        versionedEvents: [],
+        events: closedMatch?.events ?? [],
+        versionedEvents: closedMatch?.versionedEvents ?? [],
       });
       return;
     }
 
+    const closedMatch = closeExpiredMatch(record, now);
     if (record.state.status === 'finished') {
+      if (closedMatch) await saveRoom(store, roomCode, record);
       sendJson(res, 400, { ok: false, error: 'Game has already finished' });
       return;
     }
@@ -610,26 +609,34 @@ async function applyActionRequest(
     return;
   }
 
+  const now = Date.now();
   record.lastSeen[playerId] = now;
   if (!player.connected) {
     player.connected = true;
   }
 
-  if (msg.type === 'ping') {
+  const expired =
+    msg.type === 'ping'
+      ? closeExpiredMatch(record, now)
+      : resolveExpiredTimersIfNeeded(record, now);
+
+  // Return the closing state instead of applying a gameplay action after the deadline.
+  if (
+    msg.type === 'ping' ||
+    (expired && record.state.status === 'finished' && msg.type !== 'leaveRoom')
+  ) {
     record.updatedAt = now;
     await saveRoom(store, roomCode, record);
     sendJson(res, 200, {
       ok: true,
       version: record.version,
       state: record.state,
-      events: [],
-      versionedEvents: [],
-      serverTime: now,
+      events: expired?.events ?? [],
+      versionedEvents: expired?.versionedEvents ?? [],
+      serverTime: msg.type === 'ping' ? now : undefined,
     });
     return;
   }
-
-  const expired = resolveExpiredTimersIfNeeded(record, now);
 
   if (msg.type === 'leaveRoom') {
     delete record.reconnectTokens[reconnectToken];
@@ -645,8 +652,8 @@ async function applyActionRequest(
           left: true,
           version: record.version + 1,
           state: record.state,
-          events: expired.events,
-          versionedEvents: expired.versionedEvents,
+          events: expired?.events ?? [],
+          versionedEvents: expired?.versionedEvents ?? [],
         });
         return;
       }
@@ -666,8 +673,8 @@ async function applyActionRequest(
           left: true,
           version: record.version + 1,
           state: record.state,
-          events: expired.events,
-          versionedEvents: expired.versionedEvents,
+          events: expired?.events ?? [],
+          versionedEvents: expired?.versionedEvents ?? [],
         });
         return;
       }
@@ -681,15 +688,15 @@ async function applyActionRequest(
       left: true,
       version: record.version,
       state: record.state,
-      events: expired.events,
-      versionedEvents: expired.versionedEvents,
+      events: expired?.events ?? [],
+      versionedEvents: expired?.versionedEvents ?? [],
     });
     return;
   }
 
   const result = applyLobbyOrEngineAction(record.state, playerId, msg, now);
   if (result.error) {
-    if (expired.changed) await saveRoom(store, roomCode, record);
+    if (expired) await saveRoom(store, roomCode, record);
     sendJson(res, 400, { ok: false, error: result.error });
     return;
   }
@@ -706,8 +713,8 @@ async function applyActionRequest(
     ok: true,
     version: record.version,
     state: record.state,
-    events: expired.events.concat(result.events),
-    versionedEvents: expired.versionedEvents.concat(actionVersioned),
+    events: expired ? expired.events.concat(result.events) : result.events,
+    versionedEvents: expired ? expired.versionedEvents.concat(actionVersioned) : actionVersioned,
   });
 }
 
@@ -762,7 +769,7 @@ async function handleGetState(url: URL, res: ServerResponse, botDelayMs: number)
   }
 
   const expired = resolveExpiredTimersIfNeeded(record, now);
-  if (expired.changed) {
+  if (expired) {
     record.nextBotActionAt = now + botDelayMs;
   }
 
@@ -788,7 +795,7 @@ async function handleGetState(url: URL, res: ServerResponse, botDelayMs: number)
     }
   }
 
-  if (stateMutated || expired.changed || lastSeenTouched) {
+  if (stateMutated || expired || lastSeenTouched) {
     record.updatedAt = now;
     await saveRoom(store, roomCode, record);
   }
