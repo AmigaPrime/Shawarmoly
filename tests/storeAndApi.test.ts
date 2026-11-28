@@ -10,7 +10,7 @@ import {
   type UpstashRestRoomStore,
   getRoomStore,
 } from '../server/store';
-import { AUCTION_DURATION_MS, MAX_PLAYERS } from '../shared/constants';
+import { AUCTION_DURATION_MS, GAME_SCHEMA_VERSION, MAX_PLAYERS } from '../shared/constants';
 import type { ClientMessage, GameEvent, GameState } from '../shared/types';
 
 let activeServer: http.Server | null = null;
@@ -132,9 +132,19 @@ describe('RoomStore (MemoryRoomStore & UpstashRestRoomStore)', () => {
     const loaded = await store.get('MEM1');
     expect(loaded).not.toBeNull();
     expect(loaded?.state.roomCode).toBe('MEM1');
+    expect(loaded?.schemaVersion).toBe(GAME_SCHEMA_VERSION);
     // Verify structuredClone isolation
     loaded!.version = 999;
     expect((await store.get('MEM1'))?.version).toBe(1);
+
+    // Stale schemaVersion record -> deleted and returns null on get()
+    const globalMap = (globalThis as Record<string, unknown>).__shawarmolyMemoryRoomStore__ as Map<
+      string,
+      StoredRoomRecord
+    >;
+    globalMap.set('STALE1', { ...makeRecord('STALE1'), schemaVersion: GAME_SCHEMA_VERSION - 1 });
+    expect(await store.get('STALE1')).toBeNull();
+    expect(globalMap.has('STALE1')).toBe(false);
 
     // Insert expired record (>4h old) -> next read/count prunes it
     const oldTs = Date.now() - 5 * 60 * 60 * 1000;
@@ -193,12 +203,22 @@ describe('RoomStore (MemoryRoomStore & UpstashRestRoomStore)', () => {
 
       const rec = makeRecord('RED1');
       await redisStore.set('red1', rec);
+      expect(kv.has(`shawarmoly:v${GAME_SCHEMA_VERSION}:room:RED1`)).toBe(true);
       expect(await redisStore.count()).toBe(1);
-      expect((await redisStore.get('RED1'))?.state.roomCode).toBe('RED1');
+      const loadedRed = await redisStore.get('RED1');
+      expect(loadedRed?.state.roomCode).toBe('RED1');
+      expect(loadedRed?.schemaVersion).toBe(GAME_SCHEMA_VERSION);
       expect(await redisStore.get('MISSING')).toBeNull();
 
+      // Stale schemaVersion stored in Redis -> deleted and returns null
+      const staleKey = `shawarmoly:v${GAME_SCHEMA_VERSION}:room:STALE2`;
+      kv.set(staleKey, JSON.stringify({ ...makeRecord('STALE2'), schemaVersion: 1 }));
+      expect(await redisStore.get('STALE2')).toBeNull();
+      expect(kv.has(staleKey)).toBe(false);
+
       // Invalid JSON stored in Redis -> returns null gracefully
-      kv.set('shawarmoly:room:BADJSON', '{not-json');
+      const badJsonKey = `shawarmoly:v${GAME_SCHEMA_VERSION}:room:BADJSON`;
+      kv.set(badJsonKey, '{not-json');
       expect(await redisStore.get('BADJSON')).toBeNull();
 
       await redisStore.delete('RED1');
@@ -253,7 +273,9 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
 
     const health = await fetch(`${base}/api/health`);
     expect(health.status).toBe(200);
-    expect(((await health.json()) as { mode: string }).mode).toBe('vercel');
+    const healthBody = (await health.json()) as { mode: string; schemaVersion: number };
+    expect(healthBody.mode).toBe('vercel');
+    expect(healthBody.schemaVersion).toBe(GAME_SCHEMA_VERSION);
 
     const rewritten = await fetch(`${base}/api/index?route=health`);
     expect(rewritten.status).toBe(200);
@@ -350,6 +372,7 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
         status: res.status,
         data: (await res.json()) as {
           ok: boolean;
+          code?: string;
           error?: string;
           left?: boolean;
           joined?: { roomCode: string; playerId: string; reconnectToken: string };
@@ -365,21 +388,20 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
     expect(
       (await postAction({ message: { type: 'joinRoom', roomCode: '', playerName: 'A' } })).status,
     ).toBe(400);
-    expect(
-      (await postAction({ message: { type: 'joinRoom', roomCode: 'NOPE', playerName: 'A' } }))
-        .status,
-    ).toBe(400);
+    const missingJoin = await postAction({
+      message: { type: 'joinRoom', roomCode: 'NOPE', playerName: 'A' },
+    });
+    expect(missingJoin.status).toBe(404);
+    expect(missingJoin.data.code).toBe('ROOM_EXPIRED');
     expect((await postAction({ message: { type: 'ping' } })).status).toBe(400);
-    expect(
-      (
-        await postAction({
-          roomCode: 'NOPE',
-          playerId: 'p1',
-          reconnectToken: 't1',
-          message: { type: 'ping' },
-        })
-      ).status,
-    ).toBe(400);
+    const missingAuth = await postAction({
+      roomCode: 'NOPE',
+      playerId: 'p1',
+      reconnectToken: 't1',
+      message: { type: 'ping' },
+    });
+    expect(missingAuth.status).toBe(404);
+    expect(missingAuth.data.code).toBe('ROOM_EXPIRED');
 
     // Create room + join second player
     const c1 = await postAction({ message: { type: 'createRoom', playerName: 'Host' } });
@@ -695,7 +717,9 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
 
     // GET /api/state validation errors
     expect((await fetch(`${base}/api/state`)).status).toBe(400);
-    expect((await fetch(`${base}/api/state?roomCode=NOPE`)).status).toBe(404);
+    const missingState = await fetch(`${base}/api/state?roomCode=NOPE`);
+    expect(missingState.status).toBe(404);
+    expect(((await missingState.json()) as { code?: string }).code).toBe('ROOM_EXPIRED');
 
     // Leave during playing & finished room deletion
     const finRec = (await store.get(gCode))!;

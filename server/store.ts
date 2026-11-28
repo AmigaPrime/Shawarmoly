@@ -1,3 +1,4 @@
+import { GAME_SCHEMA_VERSION } from '../shared/constants.js';
 import type { GameEvent, GameState } from '../shared/types.js';
 
 export interface VersionedEvent {
@@ -6,6 +7,7 @@ export interface VersionedEvent {
 }
 
 export interface StoredRoomRecord {
+  schemaVersion?: number;
   state: GameState;
   version: number;
   events: VersionedEvent[]; // capped to last 80
@@ -23,7 +25,7 @@ export interface RoomStore {
   count(): Promise<number>;
 }
 
-const ROOM_PREFIX = 'shawarmoly:room:';
+const ROOM_PREFIX = `shawarmoly:v${GAME_SCHEMA_VERSION}:room:`;
 const MEMORY_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 const REDIS_TTL_SECONDS = 6 * 60 * 60; // 6 hours
 const GLOBAL_STORE_KEY = '__shawarmolyMemoryRoomStore__';
@@ -58,13 +60,22 @@ export class MemoryRoomStore implements RoomStore {
 
   async get(roomCode: string): Promise<StoredRoomRecord | null> {
     this.prune();
-    const record = this.rooms.get(normalizeCode(roomCode));
-    return record ? structuredClone(record) : null;
+    const key = normalizeCode(roomCode);
+    const record = this.rooms.get(key);
+    if (!record) return null;
+    if (record.schemaVersion !== GAME_SCHEMA_VERSION) {
+      this.rooms.delete(key);
+      return null;
+    }
+    return structuredClone(record);
   }
 
   async set(roomCode: string, record: StoredRoomRecord): Promise<void> {
     this.prune();
-    this.rooms.set(normalizeCode(roomCode), structuredClone(record));
+    this.rooms.set(
+      normalizeCode(roomCode),
+      structuredClone({ ...record, schemaVersion: GAME_SCHEMA_VERSION }),
+    );
   }
 
   async delete(roomCode: string): Promise<void> {
@@ -115,7 +126,12 @@ export class UpstashRestRoomStore implements RoomStore {
     const raw = await this.command<string | null>(['GET', key]);
     if (!raw) return null;
     try {
-      return JSON.parse(raw) as StoredRoomRecord;
+      const parsed = JSON.parse(raw) as StoredRoomRecord;
+      if (parsed.schemaVersion !== GAME_SCHEMA_VERSION) {
+        await this.delete(roomCode);
+        return null;
+      }
+      return parsed;
     } catch {
       return null;
     }
@@ -123,7 +139,8 @@ export class UpstashRestRoomStore implements RoomStore {
 
   async set(roomCode: string, record: StoredRoomRecord): Promise<void> {
     const key = `${ROOM_PREFIX}${normalizeCode(roomCode)}`;
-    await this.command(['SET', key, JSON.stringify(record), 'EX', REDIS_TTL_SECONDS]);
+    const versioned: StoredRoomRecord = { ...record, schemaVersion: GAME_SCHEMA_VERSION };
+    await this.command(['SET', key, JSON.stringify(versioned), 'EX', REDIS_TTL_SECONDS]);
   }
 
   async delete(roomCode: string): Promise<void> {

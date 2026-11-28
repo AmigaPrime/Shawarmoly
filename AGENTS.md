@@ -44,3 +44,5 @@ mise run format
    - `strict`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitReturns`, and `noFallthroughCasesInSwitch` are all enabled.
 5. **Runtime & Entrypoint**:
    - `server/main.ts` is the local server entrypoint (`bun --watch server/main.ts` / `bun server/main.ts`), keeping `server/index.ts` side-effect free for testing.
+6. **Schema Versioning (`GAME_SCHEMA_VERSION` in `shared/constants.ts`)**:
+   - Always bump `GAME_SCHEMA_VERSION` when changing `GameState`, `PlayerState`, `PropertyState`, or core game logic so active games in Redis and browser sessions cleanly reset instead of failing on stale schemas.

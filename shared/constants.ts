@@ -1,5 +1,9 @@
 import type { ColorGroup, PieceDefinition } from './types.js';
 
+// Bump whenever GameState, PlayerState, PropertyState, or core rules change so
+// active Redis rooms and browser sessions reset cleanly instead of hitting stale schemas.
+export const GAME_SCHEMA_VERSION = 2;
+
 export const CURRENCY_SYMBOL = '₪';
 
 export const MAX_PLAYERS = 8;

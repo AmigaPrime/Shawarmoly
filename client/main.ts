@@ -421,6 +421,17 @@ function bootstrap(): void {
         hud.showToast(message, 'danger');
       }
     },
+    onRoomExpired: (message) => {
+      resetTurnAnimation();
+      gameState = null;
+      playerId = null;
+      updateRoomUrl(null);
+      modals.closeAll();
+      scene.setSelectedTile(null);
+      lobby.setConnecting(false);
+      lobby.setError(message);
+      renderAll();
+    },
     onConnectionChange: (isConnected) => {
       lobby.setConnecting(!isConnected && !gameState);
       if (!isConnected && gameState && gameState.status !== 'lobby') {

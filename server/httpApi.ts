@@ -3,6 +3,7 @@ import {
   BOT_ACTION_DELAY_MS,
   BOT_NAMES,
   DEFAULT_STARTING_CASH,
+  GAME_SCHEMA_VERSION,
   MAX_PLAYERS,
   PIECE_CATALOG,
 } from '../shared/constants.js';
@@ -41,6 +42,11 @@ const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_STORED_EVENTS = 80;
 const PLAYER_INACTIVE_MS = 35_000;
 const MAX_BODY_BYTES = 1024 * 1024;
+const ROOM_EXPIRED_RESPONSE = {
+  ok: false,
+  code: 'ROOM_EXPIRED',
+  error: 'This game room expired or ended after a server update. Please start a new kitchen!',
+} as const;
 
 export interface ApiHandlerOptions {
   mode?: 'vercel' | 'local';
@@ -390,6 +396,7 @@ async function handleAction(
     state.players.push(host);
 
     const record: StoredRoomRecord = {
+      schemaVersion: GAME_SCHEMA_VERSION,
       state,
       version: 1,
       events: [],
@@ -419,7 +426,7 @@ async function handleAction(
 
     const record = await store.get(roomCode);
     if (!record) {
-      sendJson(res, 400, { ok: false, error: `Room "${roomCode}" not found` });
+      sendJson(res, 404, ROOM_EXPIRED_RESPONSE);
       return;
     }
 
@@ -492,7 +499,7 @@ async function handleAction(
 
   const record = await store.get(roomCode);
   if (!record) {
-    sendJson(res, 400, { ok: false, error: `Room "${roomCode}" not found` });
+    sendJson(res, 404, ROOM_EXPIRED_RESPONSE);
     return;
   }
 
@@ -614,7 +621,7 @@ async function handleGetState(url: URL, res: ServerResponse, botDelayMs: number)
   const store = getRoomStore();
   const record = await store.get(roomCode);
   if (!record) {
-    sendJson(res, 404, { ok: false, error: `Room "${roomCode}" not found` });
+    sendJson(res, 404, ROOM_EXPIRED_RESPONSE);
     return;
   }
 
@@ -754,6 +761,7 @@ export async function handleApiRequest(
         transport: mode === 'vercel' ? 'http' : 'ws',
         storage: store.kind,
         rooms,
+        schemaVersion: GAME_SCHEMA_VERSION,
       });
       return true;
     }

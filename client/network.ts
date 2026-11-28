@@ -1,3 +1,4 @@
+import { GAME_SCHEMA_VERSION } from '../shared/constants';
 import type { ClientMessage, GameEvent, GameState, ServerMessage } from '../shared/types';
 
 const SESSION_STORAGE_KEY = 'shawarmoly_session';
@@ -8,6 +9,7 @@ export interface SavedSession {
   roomCode: string;
   playerName: string;
   reconnectToken: string;
+  schemaVersion?: number;
 }
 
 export interface NetworkHandlers {
@@ -19,11 +21,13 @@ export interface NetworkHandlers {
   }) => void;
   onState: (state: GameState, events: GameEvent[]) => void;
   onError: (message: string) => void;
+  onRoomExpired?: (message: string) => void;
   onConnectionChange: (connected: boolean) => void;
 }
 
 interface HttpActionResponse {
   ok: boolean;
+  code?: string;
   error?: string;
   joined?: {
     roomCode: string;
@@ -38,6 +42,7 @@ interface HttpActionResponse {
 
 interface HttpStateResponse {
   ok: boolean;
+  code?: string;
   error?: string;
   unchanged?: boolean;
   version?: number;
@@ -334,13 +339,29 @@ export class GameNetwork {
               message: msg,
             }),
           });
-          const data = (await res.json()) as HttpActionResponse;
+          const data = (await res.json().catch(() => null)) as HttpActionResponse | null;
 
-          if (!res.ok || data.ok === false) {
+          if (!res.ok || !data || data.ok === false) {
+            if (res.status === 404 || data?.code === 'ROOM_EXPIRED') {
+              this.stopHttpPolling();
+              this.clearSession();
+              this.httpRoomCode = null;
+              this.httpPlayerId = null;
+              this.httpReconnectToken = null;
+              this.httpVersion = 0;
+              const expiredMsg =
+                data?.error || 'Game room ended after a server update. Start a new kitchen!';
+              if (this.handlers.onRoomExpired) {
+                this.handlers.onRoomExpired(expiredMsg);
+              } else {
+                this.handlers.onError(expiredMsg);
+              }
+              continue;
+            }
             if (!this.activeInRoom && this.getSavedSession()) {
               this.clearSession();
             }
-            this.handlers.onError(data.error || 'Request failed');
+            this.handlers.onError(data?.error || `Server error (${res.status})`);
             continue;
           }
 
@@ -368,6 +389,9 @@ export class GameNetwork {
             this.handlers.onState(data.state, data.events ?? []);
           }
         } catch {
+          if (!this.activeInRoom && this.getSavedSession()) {
+            this.clearSession();
+          }
           this.handlers.onError('Network error communicating with server.');
         }
       }
@@ -413,16 +437,23 @@ export class GameNetwork {
         method: 'GET',
         cache: 'no-store',
       });
-      const data = (await res.json()) as HttpStateResponse;
+      const data = (await res.json().catch(() => null)) as HttpStateResponse | null;
 
-      if (!res.ok || data.ok === false) {
-        if (res.status === 404) {
+      if (!res.ok || !data || data.ok === false) {
+        if (res.status === 404 || data?.code === 'ROOM_EXPIRED') {
           this.stopHttpPolling();
           this.clearSession();
           this.httpRoomCode = null;
           this.httpPlayerId = null;
           this.httpReconnectToken = null;
-          this.handlers.onError(data.error || 'Room no longer exists.');
+          this.httpVersion = 0;
+          const expiredMsg =
+            data?.error || 'Game room ended after a server update. Start a new kitchen!';
+          if (this.handlers.onRoomExpired) {
+            this.handlers.onRoomExpired(expiredMsg);
+          } else {
+            this.handlers.onError(expiredMsg);
+          }
         }
         return;
       }
@@ -440,7 +471,12 @@ export class GameNetwork {
 
   saveSession(roomCode: string, playerName: string, reconnectToken: string): void {
     try {
-      const payload: SavedSession = { roomCode, playerName, reconnectToken };
+      const payload: SavedSession = {
+        roomCode,
+        playerName,
+        reconnectToken,
+        schemaVersion: GAME_SCHEMA_VERSION,
+      };
       sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage errors
@@ -452,11 +488,16 @@ export class GameNetwork {
       const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
       if (!raw) return null;
       const parsed = JSON.parse(raw) as Partial<SavedSession>;
+      if (parsed.schemaVersion !== GAME_SCHEMA_VERSION) {
+        this.clearSession();
+        return null;
+      }
       if (parsed.roomCode && parsed.playerName && parsed.reconnectToken) {
         return {
           roomCode: parsed.roomCode,
           playerName: parsed.playerName,
           reconnectToken: parsed.reconnectToken,
+          schemaVersion: parsed.schemaVersion,
         };
       }
       return null;
