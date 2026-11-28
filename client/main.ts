@@ -101,7 +101,7 @@ function bootstrap(): void {
     onTileClick: (tileIndex) => {
       sound.playClick();
       scene.setSelectedTile(tileIndex);
-      if (!compactViewport.matches) scene.focusTile(tileIndex);
+      if (!compactViewport.matches && cameraPreset !== 'follow') scene.focusTile(tileIndex);
       if (gameState && gameState.status !== 'lobby') {
         modals.openTileInspector(tileIndex);
       }
@@ -145,12 +145,20 @@ function bootstrap(): void {
   const renderAll = (): void => {
     lobby.render(gameState, playerId, restoringRoomCode);
     if (gameState && playerId && gameState.status !== 'lobby') {
+      if (gameState.status === 'playing' && !document.body.classList.contains('is-playing')) {
+        cameraPreset = 'follow';
+        scene.setCameraPreset(cameraPreset);
+      }
       hud.render(gameState, playerId, sound.isMuted(), cameraPreset, getAnimationStatus());
       document.body.classList.add('is-playing');
       modals.syncState(gameState, playerId);
       if (gameState.status === 'playing') fullscreen.showForGame(gameState.roomCode);
       else fullscreen.hide();
     } else {
+      if (document.body.classList.contains('is-playing')) {
+        cameraPreset = 'isometric';
+        scene.setCameraPreset(cameraPreset);
+      }
       document.body.classList.remove('is-playing');
       hud.hide();
       fullscreen.hide();
