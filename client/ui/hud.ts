@@ -182,9 +182,8 @@ export class HudView {
           }
         </button>`
       : '';
-    const roundLabel = `Round ${state.roundNumber}/${MAX_GAME_ROUNDS}`;
+    const roundProgress = `${state.roundNumber}/${MAX_GAME_ROUNDS}`;
     const mobileMenuInfo = [
-      roundLabel,
       state.settings.freeParkingPot
         ? `Amba pot ${CURRENCY_SYMBOL}${state.freeParkingPot.toLocaleString()}`
         : '',
@@ -294,12 +293,13 @@ export class HudView {
     );
     topbar.innerHTML = `
         <div class="hud-mobile-summary hud-mobile-control">
+          <span class="hud-mobile-round"><span>Round</span> <span>${roundProgress}</span></span>
           ${mobileCashHtml}
           <span class="hud-mobile-turn ${turnClasses}" role="status"><span>${mobileTurnInfo}</span></span>
           ${visibleDice ? `<span class="hud-mobile-dice" role="img" aria-label="Dice total: ${visibleDice.total}">🎲 ${visibleDice.total}</span>` : ''}
         </div>
         <div class="hud-top-left">
-          <span class="hud-pill" title="The last surviving chef or the highest net worth at closing wins">${roundLabel}</span>
+          <span class="hud-pill" title="The last surviving chef or the highest net worth at closing wins">Round ${roundProgress}</span>
           <button type="button" class="btn btn-cream btn-sm" id="hud-copy-room" title="Copy Room Code / Invite Link">
             <span class="hud-room-icon" aria-hidden="true">🏷️</span>
             <span class="hud-room-label" aria-hidden="true">ROOM</span>

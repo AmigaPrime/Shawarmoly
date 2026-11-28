@@ -88,6 +88,15 @@
     line-height: 1.08;
   }
 
+  .hud-mobile-round {
+    flex: none;
+    flex-direction: column;
+    justify-content: center;
+    gap: 0;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
   #hud-mobile-cash {
     flex-shrink: 0;
     color: #14532d;
