@@ -117,13 +117,17 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   });
 }
 
+function tagEvents(version: number, events: GameEvent[]): VersionedEvent[] {
+  return events.map((event) => ({ version, event }));
+}
+
 function appendEvents(
   existing: VersionedEvent[],
   version: number,
   events: GameEvent[],
 ): VersionedEvent[] {
   if (events.length === 0) return existing;
-  const next = existing.concat(events.map((event) => ({ version, event })));
+  const next = existing.concat(tagEvents(version, events));
   return next.length > MAX_STORED_EVENTS ? next.slice(-MAX_STORED_EVENTS) : next;
 }
 
@@ -341,7 +345,7 @@ function findPendingBotAction(state: GameState): { botId: string; action: Client
 function resolveExpiredAuctionIfNeeded(
   record: StoredRoomRecord,
   now: number,
-): { changed: boolean; events: GameEvent[] } {
+): { changed: boolean; events: GameEvent[]; versionedEvents: VersionedEvent[] } {
   if (
     record.state.status === 'playing' &&
     record.state.phase === 'auction' &&
@@ -353,9 +357,13 @@ function resolveExpiredAuctionIfNeeded(
     record.version += 1;
     record.events = appendEvents(record.events, record.version, res.events);
     record.updatedAt = now;
-    return { changed: true, events: res.events };
+    return {
+      changed: true,
+      events: res.events,
+      versionedEvents: tagEvents(record.version, res.events),
+    };
   }
-  return { changed: false, events: [] };
+  return { changed: false, events: [], versionedEvents: [] };
 }
 
 async function handleAction(
@@ -413,6 +421,7 @@ async function handleAction(
       version: record.version,
       state: record.state,
       events: [],
+      versionedEvents: [],
     });
     return;
   }
@@ -446,6 +455,7 @@ async function handleAction(
           version: record.version,
           state: record.state,
           events: [],
+          versionedEvents: [],
         });
         return;
       }
@@ -481,6 +491,7 @@ async function handleAction(
       version: record.version,
       state: record.state,
       events: [],
+      versionedEvents: [],
     });
     return;
   }
@@ -527,6 +538,7 @@ async function handleAction(
       version: record.version,
       state: record.state,
       events: [],
+      versionedEvents: [],
       serverTime: now,
     });
     return;
@@ -549,6 +561,7 @@ async function handleAction(
           version: record.version + 1,
           state: record.state,
           events: expired.events,
+          versionedEvents: expired.versionedEvents,
         });
         return;
       }
@@ -569,6 +582,7 @@ async function handleAction(
           version: record.version + 1,
           state: record.state,
           events: expired.events,
+          versionedEvents: expired.versionedEvents,
         });
         return;
       }
@@ -583,6 +597,7 @@ async function handleAction(
       version: record.version,
       state: record.state,
       events: expired.events,
+      versionedEvents: expired.versionedEvents,
     });
     return;
   }
@@ -603,11 +618,13 @@ async function handleAction(
   record.updatedAt = now;
 
   await store.set(roomCode, record);
+  const actionVersioned = tagEvents(record.version, result.events);
   sendJson(res, 200, {
     ok: true,
     version: record.version,
     state: record.state,
     events: expired.events.concat(result.events),
+    versionedEvents: expired.versionedEvents.concat(actionVersioned),
   });
 }
 
@@ -702,7 +719,8 @@ async function handleGetState(url: URL, res: ServerResponse, botDelayMs: number)
     return;
   }
 
-  const events = record.events.filter((entry) => entry.version > since).map((entry) => entry.event);
+  const versionedEvents = record.events.filter((entry) => entry.version > since);
+  const events = versionedEvents.map((entry) => entry.event);
 
   sendJson(res, 200, {
     ok: true,
@@ -710,6 +728,7 @@ async function handleGetState(url: URL, res: ServerResponse, botDelayMs: number)
     version: record.version,
     state: record.state,
     events,
+    versionedEvents,
   });
 }
 

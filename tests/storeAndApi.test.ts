@@ -379,6 +379,7 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
           version?: number;
           state?: GameState;
           events?: GameEvent[];
+          versionedEvents?: Array<{ version: number; event: GameEvent }>;
           serverTime?: number;
         },
       };
@@ -405,6 +406,7 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
 
     // Create room + join second player
     const c1 = await postAction({ message: { type: 'createRoom', playerName: 'Host' } });
+    expect(c1.data.versionedEvents).toEqual([]);
     const roomCode = c1.data.joined!.roomCode;
     const p1 = {
       playerId: c1.data.joined!.playerId,
@@ -580,7 +582,12 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
       playerId: g2.data.joined!.playerId,
       reconnectToken: g2.data.joined!.reconnectToken,
     };
-    await postAction({ roomCode: gCode, ...gp1, message: { type: 'startGame' } });
+    const startRes = await postAction({ roomCode: gCode, ...gp1, message: { type: 'startGame' } });
+    expect(startRes.status).toBe(200);
+    expect(startRes.data.versionedEvents?.length).toBe(startRes.data.events?.length);
+    for (const entry of startRes.data.versionedEvents ?? []) {
+      expect(entry.version).toBe(startRes.data.version!);
+    }
 
     // Late join after start -> 400
     expect(
@@ -705,9 +712,21 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
     const stateBody = (await stateRes.json()) as {
       ok: boolean;
       unchanged: boolean;
+      version: number;
       state: GameState;
+      events: GameEvent[];
+      versionedEvents: Array<{ version: number; event: GameEvent }>;
     };
     expect(stateBody.unchanged).toBe(false);
+    expect(stateBody.versionedEvents.length).toBe(stateBody.events.length);
+    expect(stateBody.versionedEvents.length).toBeGreaterThan(0);
+    expect(stateBody.versionedEvents.map((e) => e.event)).toEqual(stateBody.events);
+    let prevEvVersion = 0;
+    for (const entry of stateBody.versionedEvents) {
+      expect(entry.version).toBeGreaterThanOrEqual(prevEvVersion);
+      expect(entry.version).toBeLessThanOrEqual(stateBody.version);
+      prevEvVersion = entry.version;
+    }
     expect(stateBody.state.phase).toBe('postRoll');
     expect(stateBody.state.players.find((p) => p.id === gp1.playerId)!.connected).toBe(true);
     expect(stateBody.state.players.find((p) => p.id === gp2.playerId)!.connected).toBe(false);
@@ -848,10 +867,28 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
 
     // Now bot is in preRoll -> next poll executes bot rollDice via getCurrentPlayer branch
     const bRec6Roll = (await store.get(bCode))!;
+    const sinceBeforeBotRoll = bRec6Roll.version;
     bRec6Roll.state.currentTurnIndex = bRec6Roll.state.turnOrder.indexOf(botXId);
     bRec6Roll.nextBotActionAt = 0;
     await store.set(bCode, bRec6Roll);
-    await fetch(`${base}/api/state?roomCode=${bCode}&since=0`);
+    const botRollStateRes = await fetch(
+      `${base}/api/state?roomCode=${bCode}&since=${sinceBeforeBotRoll}`,
+    );
+    const botRollStateBody = (await botRollStateRes.json()) as {
+      ok: boolean;
+      unchanged: boolean;
+      version: number;
+      events: GameEvent[];
+      versionedEvents: Array<{ version: number; event: GameEvent }>;
+    };
+    expect(botRollStateBody.unchanged).toBe(false);
+    expect(botRollStateBody.version).toBeGreaterThan(sinceBeforeBotRoll);
+    expect(botRollStateBody.versionedEvents.length).toBeGreaterThan(0);
+    expect(botRollStateBody.versionedEvents.length).toBe(botRollStateBody.events.length);
+    for (const entry of botRollStateBody.versionedEvents) {
+      expect(entry.version).toBeGreaterThan(sinceBeforeBotRoll);
+      expect(entry.version).toBe(botRollStateBody.version);
+    }
     expect((await store.get(bCode))!.state.lastDice).not.toBeNull();
 
     const bRec7 = (await store.get(bCode))!;

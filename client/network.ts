@@ -25,6 +25,11 @@ export interface NetworkHandlers {
   onConnectionChange: (connected: boolean) => void;
 }
 
+interface VersionedGameEvent {
+  version: number;
+  event: GameEvent;
+}
+
 interface HttpActionResponse {
   ok: boolean;
   code?: string;
@@ -38,6 +43,7 @@ interface HttpActionResponse {
   version?: number;
   state?: GameState;
   events?: GameEvent[];
+  versionedEvents?: VersionedGameEvent[];
 }
 
 interface HttpStateResponse {
@@ -48,6 +54,7 @@ interface HttpStateResponse {
   version?: number;
   state?: GameState;
   events?: GameEvent[];
+  versionedEvents?: VersionedGameEvent[];
 }
 
 export class GameNetwork {
@@ -384,9 +391,8 @@ export class GameNetwork {
               reconnectToken: data.joined.reconnectToken,
               state: data.state,
             });
-          } else if (data.state && !data.left) {
-            this.httpVersion = Math.max(this.httpVersion, data.version ?? this.httpVersion);
-            this.handlers.onState(data.state, data.events ?? []);
+          } else if (this.activeInRoom && data.state && !data.left) {
+            this.deliverHttpState(data);
           }
         } catch {
           if (!this.activeInRoom && this.getSavedSession()) {
@@ -415,9 +421,33 @@ export class GameNetwork {
     this.pollInFlight = false;
   }
 
+  private deliverHttpState(data: {
+    version?: number;
+    state?: GameState;
+    events?: GameEvent[];
+    versionedEvents?: VersionedGameEvent[];
+  }): void {
+    if (!data.state) return;
+
+    const incomingVersion = data.version ?? this.httpVersion;
+    if (data.version !== undefined && incomingVersion <= this.httpVersion) {
+      return;
+    }
+
+    const unseenEvents = Array.isArray(data.versionedEvents)
+      ? data.versionedEvents
+          .filter((entry) => entry.version > this.httpVersion)
+          .map((entry) => entry.event)
+      : (data.events ?? []);
+
+    this.httpVersion = Math.max(this.httpVersion, incomingVersion);
+    this.handlers.onState(data.state, unseenEvents);
+  }
+
   private async pollHttpState(): Promise<void> {
     if (
       this.pollInFlight ||
+      this.flushingHttp ||
       this.manualDisconnect ||
       this.mode !== 'http' ||
       !this.httpRoomCode ||
@@ -426,10 +456,11 @@ export class GameNetwork {
       return;
     }
 
+    const requestedRoomCode = this.httpRoomCode;
     this.pollInFlight = true;
     try {
       const qs = new URLSearchParams({
-        roomCode: this.httpRoomCode,
+        roomCode: requestedRoomCode,
         since: String(this.httpVersion),
         playerId: this.httpPlayerId,
       });
@@ -437,7 +468,13 @@ export class GameNetwork {
         method: 'GET',
         cache: 'no-store',
       });
+      if (!this.activeInRoom || this.httpRoomCode !== requestedRoomCode) {
+        return;
+      }
       const data = (await res.json().catch(() => null)) as HttpStateResponse | null;
+      if (!this.activeInRoom || this.httpRoomCode !== requestedRoomCode) {
+        return;
+      }
 
       if (!res.ok || !data || data.ok === false) {
         if (res.status === 404 || data?.code === 'ROOM_EXPIRED') {
@@ -459,8 +496,7 @@ export class GameNetwork {
       }
 
       if (!data.unchanged && data.state) {
-        this.httpVersion = Math.max(this.httpVersion, data.version ?? this.httpVersion);
-        this.handlers.onState(data.state, data.events ?? []);
+        this.deliverHttpState(data);
       }
     } catch {
       // Transient polling failures will retry on next tick

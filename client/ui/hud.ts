@@ -57,6 +57,7 @@ export class HudView {
   private callbacks: HudCallbacks;
   private shellEl: HTMLElement | null = null;
   private toastStackEl: HTMLElement | null = null;
+  private recentToasts = new Map<string, number>();
 
   constructor(root: HTMLElement, callbacks: HudCallbacks) {
     this.root = root;
@@ -274,6 +275,20 @@ export class HudView {
   }
 
   showToast(message: string, tone: 'info' | 'money' | 'danger' | 'card' | 'win' = 'info'): void {
+    const key = `${tone}:${message}`;
+    const now = Date.now();
+    if (now - (this.recentToasts.get(key) ?? 0) < 1500) {
+      return;
+    }
+    this.recentToasts.set(key, now);
+    if (this.recentToasts.size > 20) {
+      for (const [entryKey, timestamp] of this.recentToasts.entries()) {
+        if (now - timestamp > 5000) {
+          this.recentToasts.delete(entryKey);
+        }
+      }
+    }
+
     this.ensureContainer();
     if (!this.toastStackEl) return;
 

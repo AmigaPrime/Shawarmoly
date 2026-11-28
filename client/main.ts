@@ -622,7 +622,7 @@ function bootstrap(): void {
       scene.setSelectedTile(null);
     },
     onChooseBoon: (boonId: string) => {
-      sound.playBoonPick();
+      sound.playClick();
       network.send({ type: 'chooseBoon', boonId });
     },
     onRerollBoons: () => {
