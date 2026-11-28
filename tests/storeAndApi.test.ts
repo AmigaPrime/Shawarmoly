@@ -221,10 +221,10 @@ describe('RoomStore (MemoryRoomStore & UpstashRestRoomStore)', () => {
       expect(loadedRed?.state.roomCode).toBe('RED1');
       expect(loadedRed?.schemaVersion).toBe(GAME_SCHEMA_VERSION);
       const competing = (await redisStore.get('RED1'))!;
-      competing.state.settings.minigamesEnabled = false;
+      competing.state.settings.doubleGoBonus = true;
       expect(await redisStore.set('RED1', competing, true)).toBe(true);
       expect(await redisStore.set('RED1', loadedRed!, true)).toBe(false);
-      expect((await redisStore.get('RED1'))!.state.settings.minigamesEnabled).toBe(false);
+      expect((await redisStore.get('RED1'))!.state.settings.doubleGoBonus).toBe(true);
       expect(await redisStore.get('MISSING')).toBeNull();
 
       // Stale schemaVersion stored in Redis -> deleted and returns null
@@ -1066,15 +1066,8 @@ describe('httpApi active room admission', () => {
 });
 
 describe('httpApi match closing deadline', () => {
-  it.each([
-    'poll',
-    'auction action',
-    'minigame action',
-    'ping',
-    'fresh join',
-    'saved join',
-    'leave',
-  ] as const)('closes a stalled room on its first %s after the deadline', async (entry) => {
+  const cases = ['poll', 'auction action', 'ping', 'fresh join', 'saved join', 'leave'] as const;
+  it.each(cases)('closes a stalled room on %s after the deadline', async (entry) => {
     type Session = { roomCode: string; playerId: string; reconnectToken: string };
     type Reply = {
       status: number;
@@ -1133,21 +1126,6 @@ describe('httpApi match closing deadline', () => {
           passedPlayerIds: [],
           endsAt: deadline - 1,
         };
-      } else if (entry === 'minigame action') {
-        before.state.phase = 'minigame';
-        before.state.minigame = {
-          id: 'mg-closing',
-          gameId: 'spit-carve',
-          tileIndex: 3,
-          challengerId: host.playerId,
-          opponentId: guest.playerId,
-          stake: 100,
-          seed: 7,
-          startedAt: now,
-          endsAt: deadline - 60_000,
-          scores: { [guest.playerId]: 50 },
-          movement: { steps: 0, diceTotal: 3, lapsBefore: 0, collectGo: true, stealOnPass: true },
-        };
       } else if (entry === 'saved join') {
         before.state.players.find((p) => p.id === guest.playerId)!.connected = false;
       }
@@ -1166,11 +1144,6 @@ describe('httpApi match closing deadline', () => {
         expect(invalid.data.code).toBe('SESSION_EXPIRED');
         expect((await store.get(roomCode))?.state.status).toBe('playing');
         first = await post({ type: 'passAuction' }, host);
-      } else if (entry === 'minigame action') {
-        first = await post(
-          { type: 'submitMinigameScore', minigameId: 'mg-closing', score: 90 },
-          host,
-        );
       } else if (entry === 'ping') {
         first = await post({ type: 'ping' }, host);
         expect(first.data.serverTime).toBe(deadline);
@@ -1201,7 +1174,6 @@ describe('httpApi match closing deadline', () => {
         status: 'finished',
         finishReason: 'deadline',
         lastDice: null,
-        lastMinigameResult: null,
       });
       expect(first.data.state?.players).toHaveLength(before.state.players.length);
       expect(first.data.state?.properties[1]?.ownerId).toBeNull();
@@ -1226,9 +1198,9 @@ describe('httpApi match closing deadline', () => {
   });
 });
 
-describe('httpApi mini-game showdowns (serverless)', () => {
-  it('toggles minigamesEnabled, lets bots submit lazily, accepts human scores, and expires stale duels', async () => {
-    const port = await startCustomApiServer(15);
+describe('httpApi room write conflicts', () => {
+  it('preserves concurrent settings updates and reports persistent write failures', async () => {
+    const port = await startCustomApiServer();
     const base = `http://127.0.0.1:${port}`;
     const store = new MemoryRoomStore();
 
@@ -1255,116 +1227,16 @@ describe('httpApi mini-game showdowns (serverless)', () => {
     };
 
     const created = await postAction({
-      message: { type: 'createRoom', playerName: 'Duelist', settings: { roguelikeMode: false } },
+      message: { type: 'createRoom', playerName: 'Host' },
     });
-    const code = created.data.joined!.roomCode;
-    const human = {
-      playerId: created.data.joined!.playerId,
-      reconnectToken: created.data.joined!.reconnectToken,
-    };
-    expect(created.data.state!.settings.minigamesEnabled).toBe(true);
-
-    const off = await postAction({
-      roomCode: code,
-      ...human,
-      message: { type: 'updateSettings', settings: { minigamesEnabled: false } },
+    const host = created.data.joined!;
+    const code = host.roomCode;
+    expect(created.data.state?.settings).toMatchObject({
+      freeParkingPot: true,
+      doubleGoBonus: false,
     });
-    expect(off.data.state!.settings.minigamesEnabled).toBe(false);
-    const on = await postAction({
-      roomCode: code,
-      ...human,
-      message: { type: 'updateSettings', settings: { minigamesEnabled: true } },
-    });
-    expect(on.data.state!.settings.minigamesEnabled).toBe(true);
-
-    const botAdded = await postAction({
-      roomCode: code,
-      ...human,
-      message: { type: 'addBot', name: 'Duel Bot' },
-    });
-    const botId = botAdded.data.state!.players.find((p) => p.isBot)!.id;
-    const joined = await postAction({
-      message: { type: 'joinRoom', roomCode: code, playerName: 'Rival' },
-    });
-    const rival = joined.data.joined!;
-    await postAction({ roomCode: code, ...human, message: { type: 'startGame' } });
-
-    const makeMinigame = (endsAt: number) => ({
-      id: 'mg-http-1',
-      gameId: 'spit-carve' as const,
-      tileIndex: 3,
-      challengerId: human.playerId,
-      opponentId: botId,
-      stake: 100,
-      seed: 3,
-      startedAt: Date.now(),
-      endsAt,
-      scores: {} as Record<string, number>,
-      movement: { steps: 0, diceTotal: 3, lapsBefore: 0, collectGo: true, stealOnPass: true },
-    });
-
-    // 1) Lazy bot submits its mini-game score via GET /api/state
-    let rec = (await store.get(code))!;
-    rec.state.phase = 'minigame';
-    rec.state.minigame = makeMinigame(Date.now() + 60_000);
-    rec.nextBotActionAt = 0;
-    await store.set(code, rec);
-    await fetch(`${base}/api/state?roomCode=${code}&since=0`);
-    rec = (await store.get(code))!;
-    expect(rec.state.phase).toBe('minigame');
-    expect(rec.state.minigame!.scores[botId]).toBeDefined();
-
-    // 2) Bot already submitted -> nothing pending for it; poll is a no-op
-    rec.nextBotActionAt = 0;
-    await store.set(code, rec);
-    await fetch(`${base}/api/state?roomCode=${code}&since=0`);
-    expect((await store.get(code))!.state.phase).toBe('minigame');
-
-    // 3) Human submits via POST /api/action -> duel resolves, phase restored
-    const submitted = await postAction({
-      roomCode: code,
-      ...human,
-      message: { type: 'submitMinigameScore', minigameId: 'mg-http-1', score: 120 },
-    });
-    expect(submitted.status).toBe(200);
-    expect(submitted.data.state!.phase).toBe('postRoll');
-    expect(submitted.data.state!.minigame).toBeNull();
-    expect(submitted.data.state!.lastMinigameResult?.id).toBe('mg-http-1');
-
-    // 4) Expired duel (past grace) is resolved lazily by GET /api/state
-    rec = (await store.get(code))!;
-    rec.state.phase = 'minigame';
-    rec.state.minigame = makeMinigame(Date.now() - 20_000);
-    await store.set(code, rec);
-    await fetch(`${base}/api/state?roomCode=${code}&since=0`);
-    rec = (await store.get(code))!;
-    expect(rec.state.phase).toBe('postRoll');
-    expect(rec.state.minigame).toBeNull();
-    expect(rec.state.lastMinigameResult?.scores[human.playerId]).toBe(0);
-
-    // 5) Unexpired duel is untouched by an unrelated (invalid) POST; expired one resolves on POST
-    rec.state.phase = 'minigame';
-    rec.state.minigame = makeMinigame(Date.now() + 60_000);
-    await store.set(code, rec);
-    expect(
-      (await postAction({ roomCode: code, ...human, message: { type: 'payBail' } })).status,
-    ).toBe(400);
-    expect((await store.get(code))!.state.phase).toBe('minigame');
-
-    rec = (await store.get(code))!;
-    rec.state.minigame = makeMinigame(Date.now() - 20_000);
-    await store.set(code, rec);
-    expect(
-      (await postAction({ roomCode: code, ...human, message: { type: 'payBail' } })).status,
-    ).toBe(400);
-    expect((await store.get(code))!.state.phase).toBe('postRoll');
-    expect((await store.get(code))!.state.minigame).toBeNull();
 
     // Force the two requests to read the same snapshot before either can write.
-    rec = (await store.get(code))!;
-    rec.state.phase = 'minigame';
-    rec.state.minigame = { ...makeMinigame(Date.now() + 60_000), opponentId: rival.playerId };
-    await store.set(code, rec);
     const get = MemoryRoomStore.prototype.get;
     let pendingReads = 2;
     let release!: () => void;
@@ -1385,13 +1257,12 @@ describe('httpApi mini-game showdowns (serverless)', () => {
     try {
       const [a, b] = await Promise.all([
         postAction({
-          ...rival,
-          message: { type: 'submitMinigameScore', minigameId: 'mg-http-1', score: 25 },
+          ...host,
+          message: { type: 'updateSettings', settings: { freeParkingPot: false } },
         }),
         postAction({
-          roomCode: code,
-          ...human,
-          message: { type: 'submitMinigameScore', minigameId: 'mg-http-1', score: 35 },
+          ...host,
+          message: { type: 'updateSettings', settings: { doubleGoBonus: true } },
         }),
       ]);
       expect(a.status).toBe(200);
@@ -1399,13 +1270,14 @@ describe('httpApi mini-game showdowns (serverless)', () => {
     } finally {
       getSpy.mockRestore();
     }
-    const result = (await store.get(code))!.state.lastMinigameResult;
-    expect(result?.scores).toEqual({ [rival.playerId]: 25, [human.playerId]: 35 });
-    expect(result?.winnerId).toBe(human.playerId);
+    expect((await store.get(code))!.state.settings).toMatchObject({
+      freeParkingPot: false,
+      doubleGoBonus: true,
+    });
 
     const set = spyOn(MemoryRoomStore.prototype, 'set').mockResolvedValue(false);
     try {
-      const ping = { roomCode: code, ...human, message: { type: 'ping' } as const };
+      const ping = { ...host, message: { type: 'ping' } as const };
       expect((await postAction(ping)).status).toBe(409);
 
       set.mockRejectedValue(new Error('Room storage unavailable'));

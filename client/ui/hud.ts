@@ -9,7 +9,6 @@ import {
   PIECE_CATALOG,
 } from '../../shared/constants';
 import { getEffectivePrice } from '../../shared/economy';
-import { getMinigameDefinition } from '../../shared/minigames';
 import type { GameState, LogEntry, PlayerState } from '../../shared/types';
 import type { CameraPreset } from '../three/sceneManager';
 import { FullscreenPrompt } from './fullscreen';
@@ -275,12 +274,7 @@ export class HudView {
       .join('');
 
     const myOwnedCount = me ? (ownedByPlayer.get(me.id)?.length ?? 0) : 0;
-    const canManage =
-      me &&
-      !me.bankrupt &&
-      state.status === 'playing' &&
-      state.phase !== 'minigame' &&
-      !animationStatus;
+    const canManage = me && !me.bankrupt && state.status === 'playing' && !animationStatus;
     const tradeDisabled = state.phase === 'auction' || state.activeTrade !== null;
     const dockTrayHtml = this.buildDockTray(
       state,
@@ -550,14 +544,6 @@ export class HudView {
         ? `👑 ${escapeHtml(winner.name)} rules the Shawarma Empire!`
         : '👑 Shared victory!';
     }
-    if (state.phase === 'minigame' && state.minigame) {
-      const challenger = state.players.find((p) => p.id === state.minigame?.challengerId);
-      const opponent = state.players.find((p) => p.id === state.minigame?.opponentId);
-      const game = getMinigameDefinition(state.minigame.gameId);
-      const cName = escapeHtml(challenger?.name ?? 'Chef A');
-      const oName = escapeHtml(opponent?.name ?? 'Chef B');
-      return `⚔️ SHAWARMA SHOWDOWN! ${cName} vs ${oName} — ${escapeHtml(game.name)}!`;
-    }
     if (state.phase === 'choosingBoon' && state.pendingBoon) {
       if (state.pendingBoon.playerId === playerId) {
         return '⚡ Choose your Shawarma God Boon!';
@@ -625,8 +611,6 @@ export class HudView {
       return winner ? `${escapeHtml(winner.name)} wins` : 'Shared victory';
     }
     switch (state.phase) {
-      case 'minigame':
-        return 'Showdown';
       case 'choosingBoon': {
         if (state.pendingBoon?.playerId === playerId) return 'Choose a boon';
         const chooser = state.players.find((p) => p.id === state.pendingBoon?.playerId);
@@ -669,7 +653,7 @@ export class HudView {
       return `<div class="hud-dock-tray"><span class="badge badge-host hud-rolling-chip">${chipText}</span></div>`;
     }
 
-    if (!me || me.bankrupt || state.status === 'finished' || state.phase === 'minigame') {
+    if (!me || me.bankrupt || state.status === 'finished') {
       return '';
     }
 

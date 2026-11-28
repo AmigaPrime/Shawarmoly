@@ -28,7 +28,6 @@ import type {
   PlayerState,
   TradeOffer,
 } from '../../shared/types';
-import { MinigameArena, renderMinigameResultModal } from './minigames';
 
 const HEAT_PERCENT_FORMAT = new Intl.NumberFormat(undefined, {
   style: 'percent',
@@ -55,8 +54,6 @@ export interface ModalCallbacks {
   onCancelTrade(tradeId: string): void;
   onChooseBoon(boonId: string): void;
   onRerollBoons(): void;
-  onSubmitMinigameScore(minigameId: string, score: number): void;
-  onMinigameTick?: () => void;
   onBackToLobby(): void;
   onCloseTile(): void;
 }
@@ -110,25 +107,15 @@ export class ModalManager {
   private lastAutoBuyKey: string | null = null;
   private dismissedCardAt: number | null = null;
   private lastFlippedCardAt: number | null = null;
-  private dismissedMinigameResultId: string | null = null;
   private auctionTickTimer: number | null = null;
   private lastAuctionRenderKey: string | null = null;
   private animationHeld = false;
-  private minigameArena: MinigameArena;
 
   private tradeDraft: TradeDraft | null = null;
 
   constructor(root: HTMLElement, callbacks: ModalCallbacks) {
     this.root = root;
     this.callbacks = callbacks;
-    this.minigameArena = new MinigameArena(this.root, {
-      onSubmitScore: (minigameId, score) => {
-        this.callbacks.onSubmitMinigameScore(minigameId, score);
-      },
-      onTick: () => {
-        this.callbacks.onMinigameTick?.();
-      },
-    });
   }
 
   setAnimationHold(held: boolean): void {
@@ -151,7 +138,6 @@ export class ModalManager {
     this.animationHeld = false;
     this.lastAutoBuyKey = null;
     this.dismissedCardAt = state.lastCard?.drawnAt ?? null;
-    this.dismissedMinigameResultId = state.lastMinigameResult?.id ?? null;
   }
 
   syncState(state: GameState, playerId: string): void {
@@ -237,7 +223,6 @@ export class ModalManager {
 
   closeAll(): void {
     this.stopAuctionTicker();
-    this.minigameArena.unmount();
     this.lastAuctionRenderKey = null;
     this.manualModal = { kind: 'none' };
     this.tradeDraft = null;
@@ -268,24 +253,11 @@ export class ModalManager {
       // Priority 1: Victory Modal
       if (state.status === 'finished') {
         this.stopAuctionTicker();
-        this.minigameArena.unmount();
         this.lastAuctionRenderKey = null;
         this.root.classList.remove('is-hidden');
         this.renderVictoryModal(state);
         return;
       }
-
-      // Priority 1.5: Live Mario Party Shawarma Showdown Mini-Game
-      if (state.phase === 'minigame' && state.minigame) {
-        this.stopAuctionTicker();
-        this.lastAuctionRenderKey = null;
-        this.modalKey = null;
-        this.modalCard = null;
-        this.root.classList.remove('is-hidden');
-        this.minigameArena.mountOrUpdate(state, playerId);
-        return;
-      }
-      this.minigameArena.unmount();
 
       // Priority 2: Live Auction Overlay
       if (state.phase === 'auction' && state.auction) {
@@ -317,27 +289,6 @@ export class ModalManager {
         return;
       }
 
-      // Priority 3.5: Unseen Showdown Result Banner
-      if (
-        state.lastMinigameResult &&
-        state.lastMinigameResult.id !== this.dismissedMinigameResultId &&
-        (state.lastMinigameResult.challengerId === playerId ||
-          state.lastMinigameResult.opponentId === playerId)
-      ) {
-        const result = state.lastMinigameResult;
-        this.root.classList.remove('is-hidden');
-        const key = `minigame-result:${result.id}`;
-        if (this.modalKey === key) return;
-        this.modalKey = key;
-        this.modalCard = null;
-        renderMinigameResultModal(this.root, result, state, () => {
-          this.dismissedMinigameResultId = result.id;
-          this.render();
-        });
-        this.root.querySelector('.modal-card')?.classList.add('is-entering');
-        return;
-      }
-
       // Priority 4: Unseen Amba Rush / Savta's Secret Card Reveal
       if (state.lastCard && state.lastCard.drawnAt !== this.dismissedCardAt) {
         this.root.classList.remove('is-hidden');
@@ -346,7 +297,6 @@ export class ModalManager {
       }
     } else {
       this.stopAuctionTicker();
-      this.minigameArena.unmount();
       this.lastAuctionRenderKey = null;
     }
 
@@ -1819,7 +1769,6 @@ export class ModalManager {
             <div>🎲 <strong>Doubles &amp; Misrad HaBriut:</strong> Roll doubles for a bonus roll—but 3 doubles in a row sends you straight to Misrad HaBriut (Audit)!</div>
             <div>🤝 <strong>Trading &amp; Mortgaging:</strong> Trade tiles, ${CURRENCY_SYMBOL} cash, and Clean Audit Passes anytime, or mortgage unimproved tiles if cash runs low.</div>
             <div>🍟 <strong>Free Amba &amp; Chips Pot:</strong> When enabled, paid kitchen taxes fill the Amba Pot up to ${CURRENCY_SYMBOL}${FREE_PARKING_POT_CAP}. Land on Free Amba &amp; Chips to scoop it.</div>
-            <div>⚔ <strong>Showdowns:</strong> A passing or landing encounter can pause the board for a duel. The loser pays up to the shown stake, limited by cash on hand. No cash is exchanged on a tie.</div>
             <div>⚡ <strong>Hades Roguelike Mode:</strong> Claim Shawarma God Boons at start &amp; every lap, spend <strong>Fated Dashes</strong> to reroll dice, and adapt to escalating <strong>Hafla Heat</strong> mutators!</div>
             <div style="padding:10px;border-radius:14px;background:var(--toum);border:2px solid var(--espresso);">
               <strong>Controls:</strong><br/>

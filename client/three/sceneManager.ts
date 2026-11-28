@@ -581,18 +581,6 @@ export class ShawarmolyScene {
           text: '⚡ FATED DASH!',
           color: '#06b6d4',
         });
-      } else if (ev.type === 'minigameStarted') {
-        popupsToHandle.push({
-          tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
-          text: '⚔️ SHOWDOWN!',
-          color: '#f97316',
-        });
-      } else if (ev.type === 'minigameFinished') {
-        popupsToHandle.push({
-          tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
-          text: `🏆 +${CURRENCY_SYMBOL}${ev.amount ?? 0}!`,
-          color: '#facc15',
-        });
       }
     }
 

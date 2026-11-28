@@ -30,13 +30,11 @@ import {
   rerollDice,
   resolveExpiredAuction,
   resolveExpiredMatch,
-  resolveExpiredMinigame,
   respondTrade,
   rollDice,
   seatHumanPlayer,
   sellUpgrade,
   startGame,
-  submitMinigameScore,
   unmortgageProperty,
   useJailCard,
 } from './gameEngine.js';
@@ -253,9 +251,6 @@ function applyLobbyOrEngineAction(
       if (typeof incoming.roguelikeMode === 'boolean') {
         state.settings.roguelikeMode = incoming.roguelikeMode;
       }
-      if (typeof incoming.minigamesEnabled === 'boolean') {
-        state.settings.minigamesEnabled = incoming.minigamesEnabled;
-      }
       return { state, events: [] };
     }
 
@@ -335,8 +330,6 @@ function applyLobbyOrEngineAction(
       return rerollBoons(state, playerId);
     case 'rerollDice':
       return rerollDice(state, playerId);
-    case 'submitMinigameScore':
-      return submitMinigameScore(state, playerId, msg.minigameId, msg.score, now);
     default:
       return { state, events: [], error: `Unsupported action: ${(msg as { type?: string }).type}` };
   }
@@ -370,18 +363,6 @@ function findPendingBotAction(state: GameState): { botId: string; action: Client
     if (chooser) {
       const action = chooseBotAction(state, chooser.id);
       if (action) return { botId: chooser.id, action };
-    }
-    return null;
-  }
-
-  if (state.phase === 'minigame' && state.minigame) {
-    const mg = state.minigame;
-    for (const duelistId of [mg.challengerId, mg.opponentId]) {
-      const p = state.players.find((pl) => pl.id === duelistId && pl.isBot && !pl.bankrupt);
-      if (p) {
-        const action = chooseBotAction(state, p.id);
-        if (action) return { botId: p.id, action };
-      }
     }
     return null;
   }
@@ -423,10 +404,6 @@ function resolveExpiredTimersIfNeeded(record: StoredRoomRecord, now: number) {
     now >= state.auction.endsAt
   ) {
     return recordTimerResult(record, resolveExpiredAuction(state, now), now);
-  }
-  if (state.status === 'playing' && state.phase === 'minigame' && state.minigame) {
-    const result = resolveExpiredMinigame(state, now);
-    if (!result.error) return recordTimerResult(record, result, now);
   }
   return null;
 }

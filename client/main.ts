@@ -334,16 +334,6 @@ function bootstrap(): void {
           hud.showToast(`⚡ ${nameOf(ev.playerId)} used Fated Dash!`, 'info');
           break;
         }
-        case 'minigameStarted': {
-          sound.playShowdownStart();
-          hud.showToast(ev.message ?? '⚔️ Shawarma Showdown!', 'card');
-          break;
-        }
-        case 'minigameFinished': {
-          sound.playMinigameWin();
-          hud.showToast(ev.message ?? '🏆 Showdown complete!', 'win');
-          break;
-        }
         case 'toast': {
           if (ev.message) {
             hud.showToast(ev.message, 'info');
@@ -366,7 +356,6 @@ function bootstrap(): void {
     'critRent',
     'lightningZap',
     'haflaHeatUp',
-    'minigameStarted',
   ]);
 
   const network = new GameNetwork(initialRoomCode, {
@@ -689,18 +678,10 @@ function bootstrap(): void {
       sound.playClick();
       network.send({ type: 'rerollBoons' });
     },
-    onSubmitMinigameScore: (minigameId: string, score: number) => {
-      sound.playClick();
-      network.send({ type: 'submitMinigameScore', minigameId, score });
-    },
-    onMinigameTick: () => {
-      sound.playMinigameTick();
-    },
   });
 
   window.addEventListener('keydown', (e) => {
     if (isEditableElement(e.target)) return;
-    if (gameState?.phase === 'minigame') return;
 
     if (e.code === 'KeyC' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
