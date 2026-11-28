@@ -842,9 +842,9 @@ export function createCheckeredPlazaTexture(): THREE.CanvasTexture {
       }
 
       // Subtle tile bevel grout
-      ctx.strokeStyle = 'rgba(59, 31, 18, 0.16)';
-      ctx.lineWidth = 3;
-      ctx.strokeRect(col * cellSize + 1.5, row * cellSize + 1.5, cellSize - 3, cellSize - 3);
+      ctx.strokeStyle = 'rgba(59, 31, 18, 0.12)';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(col * cellSize + 2, row * cellSize + 2, cellSize - 4, cellSize - 4);
     }
   }
 
@@ -859,7 +859,10 @@ export function createCheckeredPlazaTexture(): THREE.CanvasTexture {
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.wrapS = THREE.RepeatWrapping;
   texture.wrapT = THREE.RepeatWrapping;
-  texture.anisotropy = 4;
+  texture.generateMipmaps = true;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.anisotropy = 16;
   texture.needsUpdate = true;
   return texture;
 }

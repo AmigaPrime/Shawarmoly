@@ -79,7 +79,7 @@ export class ShawarmolyScene {
     const width = Math.max(1, container.clientWidth || window.innerWidth);
     const height = Math.max(1, container.clientHeight || window.innerHeight);
 
-    this.camera = new THREE.PerspectiveCamera(44, width / height, 0.3, 120);
+    this.camera = new THREE.PerspectiveCamera(44, width / height, 0.5, 120);
     this.updateCameraTransform(1);
 
     this.renderer = new THREE.WebGLRenderer({
@@ -163,6 +163,7 @@ export class ShawarmolyScene {
     sun.shadow.camera.top = 15.5;
     sun.shadow.camera.bottom = -15.5;
     sun.shadow.bias = -0.0005;
+    sun.shadow.normalBias = 0.03;
     this.scene.add(sun);
 
     // Soft cool rim fill from opposite side for crisp cel-shaded silhouette separation

@@ -15,6 +15,7 @@ export const BOARD_OUTER_SPAN = CORNER_SIZE * 2 + 9 * EDGE_WIDTH; // 18.75
 export const HALF_BOARD = BOARD_OUTER_SPAN / 2; // 9.375
 export const TILE_HEIGHT = 0.34;
 export const TILE_TOP_Y = TILE_HEIGHT;
+const PLAZA_TOP_Y = 0.05;
 
 export interface TileWorldTransform {
   x: number;
@@ -176,11 +177,11 @@ export class ShawarmolyBoard {
 
     // Warm golden trim band around the game board edge
     const goldTrimGeo = this.trackGeo(
-      new THREE.BoxGeometry(BOARD_OUTER_SPAN + 0.3, 0.14, BOARD_OUTER_SPAN + 0.3),
+      new THREE.BoxGeometry(BOARD_OUTER_SPAN + 0.62, 0.1, BOARD_OUTER_SPAN + 0.62),
     );
     const goldTrimMat = this.trackMat(createToonMaterial(0xd97706));
     const goldTrim = new THREE.Mesh(goldTrimGeo, goldTrimMat);
-    goldTrim.position.set(0, -0.05, 0);
+    goldTrim.position.set(0, -0.1, 0);
     goldTrim.receiveShadow = true;
     this.group.add(goldTrim);
   }
@@ -462,12 +463,15 @@ export class ShawarmolyBoard {
     const plazaTex = this.trackTex(createCheckeredPlazaTexture());
     plazaTex.repeat.set(2, 2);
     const plazaMat = this.trackMat(createToonMaterial(0xffffff, { map: plazaTex }));
+    plazaMat.polygonOffset = true;
+    plazaMat.polygonOffsetFactor = -1;
+    plazaMat.polygonOffsetUnits = -1;
     const plazaMesh = new THREE.Mesh(
       this.trackGeo(new THREE.PlaneGeometry(plazaSpan, plazaSpan)),
       plazaMat,
     );
     plazaMesh.rotation.x = -Math.PI / 2;
-    plazaMesh.position.y = 0.02;
+    plazaMesh.position.y = PLAZA_TOP_Y;
     plazaMesh.receiveShadow = true;
     this.group.add(plazaMesh);
 
@@ -627,7 +631,7 @@ export class ShawarmolyBoard {
     kind: 'chance' | 'community',
   ): void {
     const deckGroup = new THREE.Group();
-    deckGroup.position.set(x, 0.02, z);
+    deckGroup.position.set(x, PLAZA_TOP_Y, z);
     deckGroup.rotation.y = Math.PI / 4;
 
     const holderMat = this.trackMat(createToonMaterial(0x3b1f12));
@@ -676,7 +680,7 @@ export class ShawarmolyBoard {
   }
 
   private buildGarlicSaucePot(): THREE.Mesh {
-    this.saucePotGroup.position.set(-4.15, 0.02, -3.85);
+    this.saucePotGroup.position.set(-4.15, PLAZA_TOP_Y, -3.85);
     this.group.add(this.saucePotGroup);
 
     const ironMat = this.trackMat(createToonMaterial(0x334155));
@@ -1134,11 +1138,11 @@ export class ShawarmolyBoard {
 
     // 5. Garlic sauce pot bubbles & glows when Free Parking pot > 0
     if (this.hasActivePot) {
-      this.saucePotGroup.position.y = 0.02 + Math.abs(Math.sin(elapsed * 3.0)) * 0.08;
+      this.saucePotGroup.position.y = PLAZA_TOP_Y + Math.abs(Math.sin(elapsed * 3.0)) * 0.08;
       this.sauceLiquidMesh.scale.setScalar(1 + Math.sin(elapsed * 6.0) * 0.04);
       this.saucePotLight.intensity = 1.1 + Math.sin(elapsed * 4.5) * 0.3;
     } else {
-      this.saucePotGroup.position.y = 0.02;
+      this.saucePotGroup.position.y = PLAZA_TOP_Y;
       this.sauceLiquidMesh.scale.setScalar(1);
       this.saucePotLight.intensity = 0;
     }
