@@ -368,6 +368,7 @@ interface HopStep {
   toZ: number;
   duration: number;
   height: number;
+  pauseAfter?: number;
 }
 
 interface PlayerTokenEntry {
@@ -381,6 +382,7 @@ interface PlayerTokenEntry {
   bankrupt: boolean;
   hopQueue: HopStep[];
   activeHop: (HopStep & { elapsed: number }) | null;
+  hopDelayRemaining: number;
   targetX: number;
   targetZ: number;
   targetYaw: number;
@@ -466,9 +468,17 @@ export class PieceController {
   public readonly group = new THREE.Group();
   private readonly entries = new Map<string, PlayerTokenEntry>();
   private activePlayerId: string | null = null;
+  private onStepHop: (() => void) | null = null;
   private readonly spotlightRingGeo = new THREE.RingGeometry(0.42, 0.56, 28);
 
-  public syncPlayers(state: GameState, events?: GameEvent[]): void {
+  public syncPlayers(
+    state: GameState,
+    events?: GameEvent[],
+    options?: { startDelay?: number; onStepHop?: () => void },
+  ): void {
+    this.onStepHop = options?.onStepHop ?? null;
+    const startDelay = options?.startDelay ?? 0;
+
     const activeTurnPlayerId = state.turnOrder[state.currentTurnIndex] ?? null;
     this.activePlayerId = state.status === 'playing' ? activeTurnPlayerId : null;
 
@@ -486,10 +496,16 @@ export class PieceController {
     }
 
     const jailedPlayerIds = new Set<string>();
+    const moveEventsByPlayer = new Map<string, GameEvent[]>();
     if (events) {
       for (const ev of events) {
         if (ev.type === 'jailed' && ev.playerId) {
           jailedPlayerIds.add(ev.playerId);
+        }
+        if ((ev.type === 'playerMoved' || ev.type === 'jailed') && ev.playerId) {
+          const list = moveEventsByPlayer.get(ev.playerId) ?? [];
+          list.push(ev);
+          moveEventsByPlayer.set(ev.playerId, list);
         }
       }
     }
@@ -541,6 +557,7 @@ export class PieceController {
           bankrupt: p.bankrupt,
           hopQueue: [],
           activeHop: null,
+          hopDelayRemaining: 0,
           targetX: slot.x,
           targetZ: slot.z,
           targetYaw: slot.yaw,
@@ -557,56 +574,135 @@ export class PieceController {
       if (p.bankrupt) {
         entry.hopQueue = [];
         entry.activeHop = null;
+        entry.hopDelayRemaining = 0;
         continue;
       }
 
-      // Trigger hopping animation if tile changed
-      if (entry.logicalTile !== p.position || entry.inJail !== p.inJail) {
+      const playerMoveEvents = moveEventsByPlayer.get(p.id) ?? [];
+
+      // Trigger hopping animation if tile/jail changed or move events arrived
+      if (
+        playerMoveEvents.length > 0 ||
+        entry.logicalTile !== p.position ||
+        entry.inJail !== p.inJail
+      ) {
         const prevTile = entry.logicalTile;
         entry.logicalTile = p.position;
         entry.inJail = p.inJail;
 
-        const isJailedJump =
-          jailedPlayerIds.has(p.id) ||
-          (p.inJail && p.position === JAIL_TILE_INDEX && prevTile !== JAIL_TILE_INDEX);
+        if (playerMoveEvents.length > 0) {
+          const queue: HopStep[] = [];
+          let curX = entry.mesh.position.x;
+          let curZ = entry.mesh.position.z;
 
-        if (isJailedJump) {
-          entry.hopQueue = [
-            {
-              fromX: entry.mesh.position.x,
-              fromZ: entry.mesh.position.z,
-              toX: slot.x,
-              toZ: slot.z,
-              duration: 0.55,
-              height: 2.2,
-            },
-          ];
-          entry.activeHop = null;
-        } else if (prevTile !== p.position) {
-          const steps = (p.position - prevTile + 40) % 40;
-          if (steps > 0) {
-            const perHopDuration = steps <= 12 ? 0.13 : Math.max(0.05, 1.4 / steps);
-            const queue: HopStep[] = [];
-            let curX = entry.mesh.position.x;
-            let curZ = entry.mesh.position.z;
+          for (let segIdx = 0; segIdx < playerMoveEvents.length; segIdx++) {
+            const ev = playerMoveEvents[segIdx];
+            const isLastSegment = segIdx === playerMoveEvents.length - 1;
 
-            for (let s = 1; s <= steps; s++) {
-              const stepTile = (prevTile + s) % 40;
-              const isLast = s === steps;
-              const nextCoord = isLast ? { x: slot.x, z: slot.z } : getTileWorldTransform(stepTile);
+            if (ev.type === 'jailed') {
+              const dest = isLastSegment
+                ? { x: slot.x, z: slot.z }
+                : getTileWorldTransform(JAIL_TILE_INDEX);
               queue.push({
                 fromX: curX,
                 fromZ: curZ,
-                toX: nextCoord.x,
-                toZ: nextCoord.z,
-                duration: perHopDuration,
-                height: 0.55,
+                toX: dest.x,
+                toZ: dest.z,
+                duration: 0.55,
+                height: 2.2,
+                pauseAfter: isLastSegment ? undefined : 0.25,
               });
-              curX = nextCoord.x;
-              curZ = nextCoord.z;
+              curX = dest.x;
+              curZ = dest.z;
+            } else if (
+              ev.type === 'playerMoved' &&
+              ev.fromTile !== undefined &&
+              ev.toTile !== undefined &&
+              ev.fromTile !== ev.toTile
+            ) {
+              const from = ev.fromTile;
+              const to = ev.toTile;
+              const backwardSteps = (from - to + 40) % 40;
+              const forwardSteps = (to - from + 40) % 40;
+              const isBackward = backwardSteps > 0 && backwardSteps <= 6 && to !== 0;
+              const steps = isBackward ? backwardSteps : forwardSteps;
+              const dir = isBackward ? -1 : 1;
+              const perHopDuration = steps <= 12 ? 0.13 : Math.max(0.05, 1.4 / steps);
+
+              for (let s = 1; s <= steps; s++) {
+                const stepTile = (((from + s * dir) % 40) + 40) % 40;
+                const isLastStep = s === steps;
+                const nextCoord =
+                  isLastSegment && isLastStep
+                    ? { x: slot.x, z: slot.z }
+                    : getTileWorldTransform(stepTile);
+                queue.push({
+                  fromX: curX,
+                  fromZ: curZ,
+                  toX: nextCoord.x,
+                  toZ: nextCoord.z,
+                  duration: perHopDuration,
+                  height: 0.55,
+                  pauseAfter: !isLastSegment && isLastStep ? 0.25 : undefined,
+                });
+                curX = nextCoord.x;
+                curZ = nextCoord.z;
+              }
             }
+          }
+
+          if (queue.length > 0) {
             entry.hopQueue = queue;
             entry.activeHop = null;
+            entry.hopDelayRemaining = startDelay;
+          }
+        } else {
+          const isJailedJump =
+            jailedPlayerIds.has(p.id) ||
+            (p.inJail && p.position === JAIL_TILE_INDEX && prevTile !== JAIL_TILE_INDEX);
+
+          if (isJailedJump) {
+            entry.hopQueue = [
+              {
+                fromX: entry.mesh.position.x,
+                fromZ: entry.mesh.position.z,
+                toX: slot.x,
+                toZ: slot.z,
+                duration: 0.55,
+                height: 2.2,
+              },
+            ];
+            entry.activeHop = null;
+            entry.hopDelayRemaining = startDelay;
+          } else if (prevTile !== p.position) {
+            const steps = (p.position - prevTile + 40) % 40;
+            if (steps > 0) {
+              const perHopDuration = steps <= 12 ? 0.13 : Math.max(0.05, 1.4 / steps);
+              const queue: HopStep[] = [];
+              let curX = entry.mesh.position.x;
+              let curZ = entry.mesh.position.z;
+
+              for (let s = 1; s <= steps; s++) {
+                const stepTile = (prevTile + s) % 40;
+                const isLast = s === steps;
+                const nextCoord = isLast
+                  ? { x: slot.x, z: slot.z }
+                  : getTileWorldTransform(stepTile);
+                queue.push({
+                  fromX: curX,
+                  fromZ: curZ,
+                  toX: nextCoord.x,
+                  toZ: nextCoord.z,
+                  duration: perHopDuration,
+                  height: 0.55,
+                });
+                curX = nextCoord.x;
+                curZ = nextCoord.z;
+              }
+              entry.hopQueue = queue;
+              entry.activeHop = null;
+              entry.hopDelayRemaining = startDelay;
+            }
           }
         }
       }
@@ -620,6 +716,16 @@ export class PieceController {
         this.entries.delete(id);
       }
     }
+  }
+
+  public isAnimating(): boolean {
+    for (const entry of this.entries.values()) {
+      if (entry.bankrupt) continue;
+      if (entry.hopDelayRemaining > 0 || entry.activeHop !== null || entry.hopQueue.length > 0) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public update(dt: number, elapsed: number): void {
@@ -641,59 +747,72 @@ export class PieceController {
 
       entry.mesh.visible = true;
 
-      // Advance hopping queue
-      if (!entry.activeHop && entry.hopQueue.length > 0) {
-        const next = entry.hopQueue.shift()!;
-        entry.activeHop = { ...next, elapsed: 0 };
-      }
-
-      if (entry.activeHop) {
-        const hop = entry.activeHop;
-        hop.elapsed += dt;
-        const t = Math.min(1, hop.elapsed / hop.duration);
-        const smoothT = t;
-
-        const x = hop.fromX + (hop.toX - hop.fromX) * smoothT;
-        const z = hop.fromZ + (hop.toZ - hop.fromZ) * smoothT;
-        const arc = Math.sin(t * Math.PI);
-        const y = TILE_TOP_Y + arc * hop.height;
-
-        entry.mesh.position.set(x, y, z);
-
-        // Squash-and-stretch!
-        const stretchY = t > 0.88 ? 0.84 : 1 + arc * 0.28;
-        const squashXZ = 1 / Math.sqrt(stretchY);
-        entry.mesh.scale.set(squashXZ, stretchY, squashXZ);
-
-        // Face travel direction smoothly
-        const dx = hop.toX - hop.fromX;
-        const dz = hop.toZ - hop.fromZ;
-        if (dx * dx + dz * dz > 0.0001) {
-          entry.mesh.rotation.y = Math.atan2(dx, dz);
-        }
-
-        if (t >= 1) {
-          entry.activeHop = null;
-        }
-      } else {
-        // Settle smoothly into multi-player slot
-        entry.mesh.position.x += (entry.targetX - entry.mesh.position.x) * Math.min(1, dt * 10);
-        entry.mesh.position.z += (entry.targetZ - entry.mesh.position.z) * Math.min(1, dt * 10);
-
-        const isActive = entry.playerId === this.activePlayerId;
-        const idleBounce = isActive ? Math.abs(Math.sin(elapsed * 4.5)) * 0.14 : 0;
-        entry.mesh.position.y = TILE_TOP_Y + idleBounce;
-
-        // Recover scale smoothly
+      if (entry.hopDelayRemaining > 0) {
+        entry.hopDelayRemaining = Math.max(0, entry.hopDelayRemaining - dt);
+        entry.mesh.position.y = TILE_TOP_Y;
         entry.mesh.scale.x += (1 - entry.mesh.scale.x) * Math.min(1, dt * 12);
         entry.mesh.scale.y += (1 - entry.mesh.scale.y) * Math.min(1, dt * 12);
         entry.mesh.scale.z += (1 - entry.mesh.scale.z) * Math.min(1, dt * 12);
+      } else {
+        // Advance hopping queue
+        if (!entry.activeHop && entry.hopQueue.length > 0) {
+          const next = entry.hopQueue.shift()!;
+          entry.activeHop = { ...next, elapsed: 0 };
+          this.onStepHop?.();
+        }
 
-        // Smoothly rotate toward tile facing
-        let diff = entry.targetYaw - entry.mesh.rotation.y;
-        while (diff > Math.PI) diff -= Math.PI * 2;
-        while (diff < -Math.PI) diff += Math.PI * 2;
-        entry.mesh.rotation.y += diff * Math.min(1, dt * 8);
+        if (entry.activeHop) {
+          const hop = entry.activeHop;
+          hop.elapsed += dt;
+          const t = Math.min(1, hop.elapsed / hop.duration);
+          const smoothT = t;
+
+          const x = hop.fromX + (hop.toX - hop.fromX) * smoothT;
+          const z = hop.fromZ + (hop.toZ - hop.fromZ) * smoothT;
+          const arc = Math.sin(t * Math.PI);
+          const y = TILE_TOP_Y + arc * hop.height;
+
+          entry.mesh.position.set(x, y, z);
+
+          // Squash-and-stretch!
+          const stretchY = t > 0.88 ? 0.84 : 1 + arc * 0.28;
+          const squashXZ = 1 / Math.sqrt(stretchY);
+          entry.mesh.scale.set(squashXZ, stretchY, squashXZ);
+
+          // Face travel direction smoothly
+          const dx = hop.toX - hop.fromX;
+          const dz = hop.toZ - hop.fromZ;
+          if (dx * dx + dz * dz > 0.0001) {
+            entry.mesh.rotation.y = Math.atan2(dx, dz);
+          }
+
+          if (t >= 1) {
+            entry.mesh.position.set(hop.toX, TILE_TOP_Y, hop.toZ);
+            if (hop.pauseAfter && hop.pauseAfter > 0) {
+              entry.hopDelayRemaining = hop.pauseAfter;
+            }
+            entry.activeHop = null;
+          }
+        } else {
+          // Settle smoothly into multi-player slot
+          entry.mesh.position.x += (entry.targetX - entry.mesh.position.x) * Math.min(1, dt * 10);
+          entry.mesh.position.z += (entry.targetZ - entry.mesh.position.z) * Math.min(1, dt * 10);
+
+          const isActive = entry.playerId === this.activePlayerId;
+          const idleBounce = isActive ? Math.abs(Math.sin(elapsed * 4.5)) * 0.14 : 0;
+          entry.mesh.position.y = TILE_TOP_Y + idleBounce;
+
+          // Recover scale smoothly
+          entry.mesh.scale.x += (1 - entry.mesh.scale.x) * Math.min(1, dt * 12);
+          entry.mesh.scale.y += (1 - entry.mesh.scale.y) * Math.min(1, dt * 12);
+          entry.mesh.scale.z += (1 - entry.mesh.scale.z) * Math.min(1, dt * 12);
+
+          // Smoothly rotate toward tile facing
+          let diff = entry.targetYaw - entry.mesh.rotation.y;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          entry.mesh.rotation.y += diff * Math.min(1, dt * 8);
+        }
       }
 
       // Spotlight ring under active player
@@ -775,7 +894,7 @@ export class DiceController {
   private readonly materials: THREE.MeshToonMaterial[];
 
   private static readonly DIE_HALF = 0.42;
-  private static readonly PLAZA_FLOOR_Y = 0.02 + DiceController.DIE_HALF;
+  private static readonly PLAZA_FLOOR_Y = 0.05 + DiceController.DIE_HALF;
 
   constructor() {
     // [+X=3, -X=4, +Y=1, -Y=6, +Z=2, -Z=5]

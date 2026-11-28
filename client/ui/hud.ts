@@ -3,6 +3,12 @@ import { COLOR_GROUP_HEX, CURRENCY_SYMBOL, JAIL_BAIL, PIECE_CATALOG } from '../.
 import type { GameState, PlayerState } from '../../shared/types';
 import type { CameraPreset } from '../three/sceneManager';
 
+export interface AnimationHudStatus {
+  phase: 'rolling' | 'moving';
+  diceRevealed: boolean;
+  message: string;
+}
+
 export interface HudCallbacks {
   onRollDice(): void;
   onBuyProperty(): void;
@@ -48,7 +54,13 @@ export class HudView {
     this.callbacks = callbacks;
   }
 
-  render(state: GameState, playerId: string, muted: boolean, cameraPreset: CameraPreset): void {
+  render(
+    state: GameState,
+    playerId: string,
+    muted: boolean,
+    cameraPreset: CameraPreset,
+    animationStatus?: AnimationHudStatus | null,
+  ): void {
     if (state.status !== 'playing' && state.status !== 'finished') {
       this.hide();
       return;
@@ -65,14 +77,21 @@ export class HudView {
     const isMyTurn = Boolean(me && !me.bankrupt && currentTurnPlayerId === playerId);
     const inDebt = Boolean(me && state.phase === 'debt' && state.debt?.playerId === playerId);
 
-    const turnBannerInfo = this.getTurnBannerText(state, currentPlayer, isMyTurn, inDebt);
+    const turnBannerInfo = animationStatus
+      ? escapeHtml(animationStatus.message)
+      : this.getTurnBannerText(state, currentPlayer, isMyTurn, inDebt);
 
-    const diceHtml = state.lastDice
-      ? `<div class="hud-pill hud-dice-pill">
-          <span>🎲 ${state.lastDice.die1} + ${state.lastDice.die2} = ${state.lastDice.total}</span>
-          ${state.lastDice.isDoubles ? '<span class="badge badge-host">DOUBLES!</span>' : ''}
-        </div>`
-      : '';
+    const diceHtml =
+      animationStatus && animationStatus.phase === 'rolling' && !animationStatus.diceRevealed
+        ? `<div class="hud-pill hud-dice-pill">
+            <span>🎲 Rolling...</span>
+          </div>`
+        : state.lastDice
+          ? `<div class="hud-pill hud-dice-pill">
+              <span>🎲 ${state.lastDice.die1} + ${state.lastDice.die2} = ${state.lastDice.total}</span>
+              ${state.lastDice.isDoubles ? '<span class="badge badge-host">DOUBLES!</span>' : ''}
+            </div>`
+          : '';
 
     const potHtml = state.settings.freeParkingPot
       ? `<div class="hud-pill hud-pot-pill" title="Free Amba &amp; Chips Pot">
@@ -151,7 +170,14 @@ export class HudView {
         : `<div class="log-line">Kitchen is open! Roll the dice to start grilling.</div>`;
 
     const myOwnedCount = me ? (ownedByPlayer.get(me.id)?.length ?? 0) : 0;
-    const dockButtonsHtml = this.buildDockButtons(state, me, isMyTurn, inDebt, myOwnedCount);
+    const dockButtonsHtml = this.buildDockButtons(
+      state,
+      me,
+      isMyTurn,
+      inDebt,
+      myOwnedCount,
+      animationStatus,
+    );
 
     this.shellEl.innerHTML = `
       <div class="hud-topbar">
@@ -301,7 +327,13 @@ export class HudView {
     isMyTurn: boolean,
     inDebt: boolean,
     myOwnedCount: number,
+    animationStatus?: AnimationHudStatus | null,
   ): string {
+    if (animationStatus) {
+      const chipText = animationStatus.phase === 'rolling' ? '🎲 Rolling...' : '👟 Moving...';
+      return `<span class="badge badge-host" style="font-size: 0.9rem; padding: 7px 16px; text-transform: none;">${chipText}</span>`;
+    }
+
     if (!me || me.bankrupt || state.status === 'finished') {
       return '';
     }

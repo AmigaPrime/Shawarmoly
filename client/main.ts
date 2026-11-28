@@ -6,7 +6,7 @@ import type { GameEvent, GameSettings, GameState, PieceId, TradeOffer } from '..
 import { SoundEngine } from './audio';
 import { GameNetwork } from './network';
 import { type CameraPreset, ShawarmolyScene } from './three/sceneManager';
-import { HudView } from './ui/hud';
+import { type AnimationHudStatus, HudView } from './ui/hud';
 import { LobbyView } from './ui/lobby';
 import { ModalManager } from './ui/modals';
 
@@ -59,7 +59,31 @@ function bootstrap(): void {
   let cameraPreset: CameraPreset = 'isometric';
   const initialRoomCode = readInitialRoomCode();
 
+  let animPhase: 'idle' | 'rolling' | 'moving' = 'idle';
+  let diceRevealed = false;
+  let animMessage = '';
+  let activeRollerId: string | null = null;
+  let activeRollerName = 'Chef';
+  let deferredEvents: GameEvent[] = [];
+  let safetyReleaseTimer: number | null = null;
+
   const sound = new SoundEngine();
+
+  const clearSafetyTimer = (): void => {
+    if (safetyReleaseTimer !== null) {
+      window.clearTimeout(safetyReleaseTimer);
+      safetyReleaseTimer = null;
+    }
+  };
+
+  const getAnimationStatus = (): AnimationHudStatus | null => {
+    if (animPhase === 'idle') return null;
+    return {
+      phase: animPhase,
+      diceRevealed,
+      message: animMessage,
+    };
+  };
 
   const scene = new ShawarmolyScene(sceneContainer, {
     onTileClick: (tileIndex) => {
@@ -70,12 +94,37 @@ function bootstrap(): void {
         modals.openTileInspector(tileIndex);
       }
     },
+    onDiceSettled: ([d1, d2]) => {
+      if (animPhase === 'idle') return;
+      animPhase = 'moving';
+      diceRevealed = true;
+      const total = d1 + d2;
+      const doublesTag = d1 === d2 ? ' (DOUBLES!)' : '';
+      const roller = activeRollerId
+        ? gameState?.players.find((p) => p.id === activeRollerId)
+        : undefined;
+      const destTileName = roller ? getTile(roller.position).shortName : null;
+      animMessage = destTileName
+        ? `👟 ${activeRollerName} rolled ${d1} + ${d2} = ${total}${doublesTag} — hopping to ${destTileName}...`
+        : `👟 ${activeRollerName} rolled ${d1} + ${d2} = ${total}${doublesTag} — moving...`;
+      hud.showToast(
+        `🎲 ${activeRollerName} rolled ${d1} + ${d2} = ${total}${d1 === d2 ? ' — DOUBLES!' : ''}!`,
+        'info',
+      );
+      renderAll();
+    },
+    onStepHop: () => {
+      sound.playHop();
+    },
+    onTurnAnimationComplete: () => {
+      finishTurnAnimation();
+    },
   });
 
   const renderAll = (): void => {
     lobby.render(gameState, playerId, initialRoomCode);
     if (gameState && playerId && gameState.status !== 'lobby') {
-      hud.render(gameState, playerId, sound.isMuted(), cameraPreset);
+      hud.render(gameState, playerId, sound.isMuted(), cameraPreset, getAnimationStatus());
       modals.syncState(gameState, playerId);
     } else {
       hud.hide();
@@ -85,7 +134,33 @@ function bootstrap(): void {
     }
   };
 
+  const resetTurnAnimation = (): void => {
+    clearSafetyTimer();
+    deferredEvents = [];
+    animPhase = 'idle';
+    diceRevealed = false;
+    animMessage = '';
+    activeRollerId = null;
+    activeRollerName = 'Chef';
+    modals.setAnimationHold(false);
+  };
+
+  const finishTurnAnimation = (): void => {
+    clearSafetyTimer();
+    const flushed = deferredEvents.splice(0, deferredEvents.length);
+    animPhase = 'idle';
+    diceRevealed = false;
+    animMessage = '';
+    activeRollerId = null;
+    if (gameState && flushed.length > 0 && gameState.status !== 'lobby') {
+      handleEvents(gameState, flushed);
+    }
+    modals.setAnimationHold(false);
+    renderAll();
+  };
+
   const leaveRoom = (): void => {
+    resetTurnAnimation();
     network.send({ type: 'leaveRoom' });
     network.clearSession();
     gameState = null;
@@ -116,7 +191,7 @@ function bootstrap(): void {
           break;
         }
         case 'playerMoved': {
-          sound.playHop();
+          // Hop SFX is driven per-hop by sceneManager's onStepHop callback
           break;
         }
         case 'propertyBought': {
@@ -202,8 +277,19 @@ function bootstrap(): void {
     }
   };
 
+  const DEFERRED_OUTCOME_EVENTS = new Set<GameEvent['type']>([
+    'rentPaid',
+    'cardDrawn',
+    'jailed',
+    'bankrupt',
+    'gameWon',
+    'auctionStarted',
+    'toast',
+  ]);
+
   const network = new GameNetwork({
     onJoined: ({ roomCode, playerId: joinedId, state }) => {
+      resetTurnAnimation();
       playerId = joinedId;
       gameState = state;
       lobby.setConnecting(false);
@@ -215,10 +301,74 @@ function bootstrap(): void {
     onState: (state, events) => {
       gameState = state;
       lobby.setConnecting(false);
+
+      if (state.status === 'lobby') {
+        resetTurnAnimation();
+        scene.syncState(state, events);
+        renderAll();
+        return;
+      }
+
+      const diceEvent = events.find((ev) => ev.type === 'diceRolled');
+      const moveEvent = events.find((ev) => ev.type === 'playerMoved' || ev.type === 'jailed');
+      const hasNewRollOrMove = Boolean(diceEvent || moveEvent);
+
+      if (hasNewRollOrMove && animPhase !== 'idle') {
+        clearSafetyTimer();
+        const prevFlushed = deferredEvents.splice(0, deferredEvents.length);
+        if (prevFlushed.length > 0) {
+          handleEvents(state, prevFlushed);
+        }
+      }
+
       scene.syncState(state, events);
-      renderAll();
-      if (state.status !== 'lobby') {
+
+      if (scene.isTurnAnimating()) {
+        if (diceEvent) {
+          sound.playDice();
+        }
+        const rollerId =
+          diceEvent?.playerId ?? moveEvent?.playerId ?? state.turnOrder[state.currentTurnIndex];
+        activeRollerId = rollerId ?? null;
+        activeRollerName = state.players.find((p) => p.id === rollerId)?.name ?? 'Chef';
+
+        if (diceEvent) {
+          animPhase = 'rolling';
+          diceRevealed = false;
+          animMessage = `🎲 ${activeRollerName} is rolling the dice...`;
+        } else if (animPhase === 'idle') {
+          animPhase = 'moving';
+          diceRevealed = true;
+          animMessage = `👟 ${activeRollerName} is moving...`;
+        }
+
+        const immediateEvents: GameEvent[] = [];
+        for (const ev of events) {
+          if (ev.type === 'diceRolled' || ev.type === 'playerMoved') continue;
+          if (DEFERRED_OUTCOME_EVENTS.has(ev.type)) {
+            deferredEvents.push(ev);
+          } else {
+            immediateEvents.push(ev);
+          }
+        }
+        if (immediateEvents.length > 0) {
+          handleEvents(state, immediateEvents);
+        }
+
+        modals.setAnimationHold(true);
+        clearSafetyTimer();
+        safetyReleaseTimer = window.setTimeout(() => {
+          finishTurnAnimation();
+        }, 5500);
+        renderAll();
+      } else if (animPhase !== 'idle') {
+        if (events.length > 0) {
+          deferredEvents.push(...events);
+        }
+        finishTurnAnimation();
+      } else {
         handleEvents(state, events);
+        renderAll();
       }
     },
     onError: (message) => {

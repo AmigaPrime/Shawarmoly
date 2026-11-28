@@ -72,12 +72,29 @@ export class ModalManager {
   private dismissedCardAt: number | null = null;
   private auctionTickTimer: number | null = null;
   private lastAuctionRenderKey: string | null = null;
+  private animationHeld = false;
 
   private tradeDraft: TradeDraft | null = null;
 
   constructor(root: HTMLElement, callbacks: ModalCallbacks) {
     this.root = root;
     this.callbacks = callbacks;
+  }
+
+  setAnimationHold(held: boolean): void {
+    this.animationHeld = held;
+    if (held) {
+      if (this.manualModal.kind === 'tile') {
+        this.manualModal = { kind: 'none' };
+      }
+      this.render();
+      return;
+    }
+    if (this.state && this.playerId) {
+      this.syncState(this.state, this.playerId);
+    } else {
+      this.render();
+    }
   }
 
   syncState(state: GameState, playerId: string): void {
@@ -90,20 +107,22 @@ export class ModalManager {
     }
 
     // Auto-open Deed Card once per turn/tile when awaiting buy decision on our turn
-    const currentTurnPlayerId = state.turnOrder[state.currentTurnIndex];
-    if (
-      state.status === 'playing' &&
-      state.phase === 'awaitingBuyDecision' &&
-      currentTurnPlayerId === playerId &&
-      state.pendingTileIndex !== null
-    ) {
-      const key = `${state.turnNumber}:${state.pendingTileIndex}`;
-      if (this.lastAutoBuyKey !== key) {
-        this.lastAutoBuyKey = key;
-        this.manualModal = { kind: 'tile', tileIndex: state.pendingTileIndex };
+    if (!this.animationHeld) {
+      const currentTurnPlayerId = state.turnOrder[state.currentTurnIndex];
+      if (
+        state.status === 'playing' &&
+        state.phase === 'awaitingBuyDecision' &&
+        currentTurnPlayerId === playerId &&
+        state.pendingTileIndex !== null
+      ) {
+        const key = `${state.turnNumber}:${state.pendingTileIndex}`;
+        if (this.lastAutoBuyKey !== key) {
+          this.lastAutoBuyKey = key;
+          this.manualModal = { kind: 'tile', tileIndex: state.pendingTileIndex };
+        }
+      } else if (state.phase !== 'awaitingBuyDecision') {
+        this.lastAutoBuyKey = null;
       }
-    } else if (state.phase !== 'awaitingBuyDecision') {
-      this.lastAutoBuyKey = null;
     }
 
     // Close tile modal automatically if auction starts on it? Let auction overlay take priority!
@@ -176,39 +195,44 @@ export class ModalManager {
       return;
     }
 
-    // Priority 1: Victory Modal
-    if (state.status === 'finished') {
+    if (!this.animationHeld) {
+      // Priority 1: Victory Modal
+      if (state.status === 'finished') {
+        this.stopAuctionTicker();
+        this.lastAuctionRenderKey = null;
+        this.root.classList.remove('is-hidden');
+        this.renderVictoryModal(state);
+        return;
+      }
+
+      // Priority 2: Live Auction Overlay
+      if (state.phase === 'auction' && state.auction) {
+        this.root.classList.remove('is-hidden');
+        this.renderAuctionModal(state, playerId);
+        return;
+      }
       this.stopAuctionTicker();
       this.lastAuctionRenderKey = null;
-      this.root.classList.remove('is-hidden');
-      this.renderVictoryModal(state);
-      return;
-    }
 
-    // Priority 2: Live Auction Overlay
-    if (state.phase === 'auction' && state.auction) {
-      this.root.classList.remove('is-hidden');
-      this.renderAuctionModal(state, playerId);
-      return;
-    }
-    this.stopAuctionTicker();
-    this.lastAuctionRenderKey = null;
+      // Priority 3: Incoming / Active Trade involving player
+      if (
+        state.activeTrade &&
+        (state.activeTrade.toPlayerId === playerId || state.activeTrade.fromPlayerId === playerId)
+      ) {
+        this.root.classList.remove('is-hidden');
+        this.renderActiveTradeModal(state, playerId, state.activeTrade);
+        return;
+      }
 
-    // Priority 3: Incoming / Active Trade involving player
-    if (
-      state.activeTrade &&
-      (state.activeTrade.toPlayerId === playerId || state.activeTrade.fromPlayerId === playerId)
-    ) {
-      this.root.classList.remove('is-hidden');
-      this.renderActiveTradeModal(state, playerId, state.activeTrade);
-      return;
-    }
-
-    // Priority 4: Unseen Amba Rush / Savta's Secret Card Reveal
-    if (state.lastCard && state.lastCard.drawnAt !== this.dismissedCardAt) {
-      this.root.classList.remove('is-hidden');
-      this.renderCardRevealModal(state);
-      return;
+      // Priority 4: Unseen Amba Rush / Savta's Secret Card Reveal
+      if (state.lastCard && state.lastCard.drawnAt !== this.dismissedCardAt) {
+        this.root.classList.remove('is-hidden');
+        this.renderCardRevealModal(state);
+        return;
+      }
+    } else {
+      this.stopAuctionTicker();
+      this.lastAuctionRenderKey = null;
     }
 
     // Priority 5: Manual modals

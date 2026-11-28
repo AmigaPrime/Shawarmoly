@@ -10,6 +10,9 @@ export type CameraPreset = 'isometric' | 'top' | 'follow' | 'plaza';
 export interface SceneCallbacks {
   onTileClick: (tileIndex: number) => void;
   onTileHover?: (tileIndex: number | null) => void;
+  onDiceSettled?: (dice: [number, number]) => void;
+  onStepHop?: () => void;
+  onTurnAnimationComplete?: () => void;
 }
 
 interface FloatingPopup {
@@ -38,6 +41,13 @@ export class ShawarmolyScene {
   private activeTurnPlayerId: string | null = null;
   private lastDiceTimestamp = 0;
   private hoveredTile: number | null = null;
+
+  // Turn choreography animation state
+  private pendingDiceResult: [number, number] | null = null;
+  private wasDiceRolling = false;
+  private turnAnimActive = false;
+  private landingBeatRemaining = 0;
+  private deferredPopups: Array<{ tileIndex: number; text: string; color: string }> = [];
 
   // Smooth spherical camera state
   private currentTarget = new THREE.Vector3(0, 0.3, 0);
@@ -362,56 +372,130 @@ export class ShawarmolyScene {
     });
   }
 
+  public isTurnAnimating(): boolean {
+    return this.turnAnimActive || this.dice.isRolling() || this.pieces.isAnimating();
+  }
+
+  private flushDeferredPopups(): void {
+    if (this.deferredPopups.length === 0) return;
+    const toSpawn = this.deferredPopups.splice(0, this.deferredPopups.length);
+    for (const p of toSpawn) {
+      this.spawnFloatingText(p.tileIndex, p.text, p.color);
+    }
+  }
+
   public syncState(state: GameState, events?: GameEvent[]): void {
     this.board.syncProperties(state);
-    this.pieces.syncPlayers(state, events);
     this.activeTurnPlayerId =
       state.status === 'playing' ? (state.turnOrder[state.currentTurnIndex] ?? null) : null;
 
-    // Trigger dice toss when a new roll arrives
-    let rolledFromEvent = false;
+    if (state.status === 'lobby') {
+      this.turnAnimActive = false;
+      this.wasDiceRolling = false;
+      this.pendingDiceResult = null;
+      this.landingBeatRemaining = 0;
+      this.deferredPopups = [];
+      this.pieces.syncPlayers(state, events, {
+        startDelay: 0,
+        onStepHop: this.callbacks.onStepHop,
+      });
+      return;
+    }
+
+    // Detect whether a new dice roll is starting
+    let rolledDice: [number, number] | null = null;
     if (events) {
-      const hasJailed = events.some((ev) => ev.type === 'jailed');
       for (const ev of events) {
         if (ev.type === 'diceRolled' && ev.dice) {
-          this.dice.rollTo(ev.dice[0], ev.dice[1]);
-          rolledFromEvent = true;
+          rolledDice = [ev.dice[0], ev.dice[1]];
           if (state.lastDice) {
             this.lastDiceTimestamp = state.lastDice.rolledAt;
           }
-        } else if (
+          break;
+        }
+      }
+    }
+
+    if (!rolledDice && state.lastDice && state.lastDice.rolledAt > this.lastDiceTimestamp) {
+      this.lastDiceTimestamp = state.lastDice.rolledAt;
+      rolledDice = [state.lastDice.die1, state.lastDice.die2];
+    }
+
+    const popupsToHandle: Array<{ tileIndex: number; text: string; color: string }> = [];
+    if (events) {
+      const hasJailed = events.some((ev) => ev.type === 'jailed');
+      for (const ev of events) {
+        if (
           ev.type === 'playerMoved' &&
           !hasJailed &&
           ev.fromTile !== undefined &&
           ev.toTile !== undefined &&
           ev.toTile < ev.fromTile
         ) {
-          const goAmount =
-            state.settings.doubleGoBonus && ev.toTile === 0 ? PASS_GO_BONUS * 2 : PASS_GO_BONUS;
-          this.spawnFloatingText(0, `+${CURRENCY_SYMBOL}${goAmount}`, '#22c55e');
+          const backwardSteps = (ev.fromTile - ev.toTile + 40) % 40;
+          if (backwardSteps > 6 || ev.toTile === 0) {
+            const goAmount =
+              state.settings.doubleGoBonus && ev.toTile === 0 ? PASS_GO_BONUS * 2 : PASS_GO_BONUS;
+            popupsToHandle.push({
+              tileIndex: 0,
+              text: `+${CURRENCY_SYMBOL}${goAmount}`,
+              color: '#22c55e',
+            });
+          }
         } else if (ev.type === 'propertyBought' && ev.tileIndex !== undefined) {
           const label =
             ev.amount !== undefined ? `BOUGHT! -${CURRENCY_SYMBOL}${ev.amount}` : 'BOUGHT!';
-          this.spawnFloatingText(ev.tileIndex, label, '#22c55e');
+          popupsToHandle.push({ tileIndex: ev.tileIndex, text: label, color: '#22c55e' });
         } else if (ev.type === 'rentPaid' && ev.tileIndex !== undefined) {
-          this.spawnFloatingText(ev.tileIndex, `-${CURRENCY_SYMBOL}${ev.amount ?? 0}`, '#ef4444');
+          popupsToHandle.push({
+            tileIndex: ev.tileIndex,
+            text: `-${CURRENCY_SYMBOL}${ev.amount ?? 0}`,
+            color: '#ef4444',
+          });
         } else if (ev.type === 'upgraded' && ev.tileIndex !== undefined) {
-          this.spawnFloatingText(ev.tileIndex, 'BASTA UP!', '#facc15');
+          popupsToHandle.push({ tileIndex: ev.tileIndex, text: 'BASTA UP!', color: '#facc15' });
         } else if (ev.type === 'jailed') {
-          this.spawnFloatingText(JAIL_TILE_INDEX, 'AUDIT!', '#f97316');
+          popupsToHandle.push({ tileIndex: JAIL_TILE_INDEX, text: 'AUDIT!', color: '#f97316' });
         } else if (ev.type === 'auctionWon' && ev.tileIndex !== undefined) {
-          this.spawnFloatingText(
-            ev.tileIndex,
-            `SOLD ${CURRENCY_SYMBOL}${ev.amount ?? 0}!`,
-            '#38bdf8',
-          );
+          popupsToHandle.push({
+            tileIndex: ev.tileIndex,
+            text: `SOLD ${CURRENCY_SYMBOL}${ev.amount ?? 0}!`,
+            color: '#38bdf8',
+          });
         }
       }
     }
 
-    if (!rolledFromEvent && state.lastDice && state.lastDice.rolledAt !== this.lastDiceTimestamp) {
-      this.lastDiceTimestamp = state.lastDice.rolledAt;
-      this.dice.rollTo(state.lastDice.die1, state.lastDice.die2);
+    if (rolledDice) {
+      this.flushDeferredPopups();
+      this.dice.rollTo(rolledDice[0], rolledDice[1]);
+      this.pendingDiceResult = rolledDice;
+      this.wasDiceRolling = true;
+      this.pieces.syncPlayers(state, events, {
+        startDelay: 1.08,
+        onStepHop: this.callbacks.onStepHop,
+      });
+      this.turnAnimActive = true;
+      this.landingBeatRemaining = 0.35;
+      this.deferredPopups.push(...popupsToHandle);
+    } else {
+      this.pieces.syncPlayers(state, events, {
+        startDelay: 0,
+        onStepHop: this.callbacks.onStepHop,
+      });
+      if (this.pieces.isAnimating()) {
+        if (!this.turnAnimActive) {
+          this.turnAnimActive = true;
+          this.landingBeatRemaining = 0.3;
+        }
+        this.deferredPopups.push(...popupsToHandle);
+      } else if (this.turnAnimActive) {
+        this.deferredPopups.push(...popupsToHandle);
+      } else {
+        for (const p of popupsToHandle) {
+          this.spawnFloatingText(p.tileIndex, p.text, p.color);
+        }
+      }
     }
   }
 
@@ -479,6 +563,26 @@ export class ShawarmolyScene {
     this.board.update(dt, this.elapsed);
     this.pieces.update(dt, this.elapsed);
     this.dice.update(dt);
+
+    if (this.wasDiceRolling && !this.dice.isRolling()) {
+      this.wasDiceRolling = false;
+      const result = this.pendingDiceResult;
+      this.pendingDiceResult = null;
+      if (result) {
+        this.callbacks.onDiceSettled?.(result);
+      }
+    }
+
+    if (this.turnAnimActive && !this.dice.isRolling() && !this.pieces.isAnimating()) {
+      this.flushDeferredPopups();
+      this.landingBeatRemaining -= dt;
+      if (this.landingBeatRemaining <= 0) {
+        this.landingBeatRemaining = 0;
+        this.turnAnimActive = false;
+        this.callbacks.onTurnAnimationComplete?.();
+      }
+    }
+
     this.updatePopups(dt);
     this.updateCameraTransform(Math.min(1, dt * 7.5));
 
