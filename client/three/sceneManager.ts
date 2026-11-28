@@ -156,6 +156,7 @@ export class ShawarmolyScene {
     this.scene.add(this.board.group);
 
     this.pieces = new PieceController();
+    container.appendChild(this.pieces.nameplates);
     this.scene.add(this.pieces.group);
 
     this.dice = new DiceController();
@@ -755,6 +756,8 @@ export class ShawarmolyScene {
     this.updateCameraTransform(Math.min(1, dt * 7.5));
 
     this.renderer.render(this.scene, this.camera);
+    this.renderer.getSize(this.renderSize);
+    this.pieces.positionNameplates(this.camera, this.renderSize.x, this.renderSize.y);
   };
 
   public dispose(): void {

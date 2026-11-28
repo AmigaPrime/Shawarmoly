@@ -9,6 +9,7 @@ An Overcooked-inspired, cartoony 3D Shawarma-themed Monopoly battle built with *
 - **Amba Rush & Savta's Secret**: Draw classic 90s Israeli twist cards, scoop the **Free Amba & Chips Pot**, ride *Sherut Taxi #4* and *Egged Bus 480*, or survive a *Misrad HaBriut* Health Audit (unless you hold a *Clean Audit Pass*!).
 - **Shawarma Showdowns**: When a chef lands on or passes an active rival, movement pauses for a randomly selected duel: Spit Carve Frenzy, Laffa Order Rush, Precision Amba Pour, or Falling Bamba Catch. The loser transfers up to the posted stake from available cash; ties transfer nothing. Hosts can disable Showdowns in the lobby.
 - **8 Collectible Chef Tokens**: *Shani's Toque*, *HaTikva Spit*, *Mega Laffa*, *Amba Squeeze*, *Kadur Falafel*, *Wolt Scooter*, *Skhug Chili*, and *Mangal Tongs*.
+- **Chef Names**: Color-coded name badges float above the corresponding tokens, including when chefs share a tile.
 - **Real-Time Multiplayer & Serverless Fallback**: WebSocket rooms locally, with automatic HTTP `/api/*` fallback for Vercel serverless hosting.
 - **Edge-to-Edge Mobile Board**: Portrait and landscape both keep the 3D board behind compact, non-scrolling turn controls. Find the roster and secondary tools in the table menu, and opt into fullscreen when the match begins.
 - **Follow Camera**: The camera follows the active chef by default. Cycle camera views for an overview, or tap Center on mobile.

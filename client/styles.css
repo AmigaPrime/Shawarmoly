@@ -65,6 +65,42 @@ body {
   height: 100%;
 }
 
+.chef-nameplates {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.chef-nameplate {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: max-content;
+  max-width: 180px;
+  overflow: hidden;
+  visibility: hidden;
+  padding: 1px 6px;
+  border: 1px solid var(--espresso);
+  border-radius: 999px;
+  background: var(--cream);
+  box-shadow: 0 1px 0 var(--espresso);
+  font-size: 12px;
+  font-weight: 900;
+  line-height: 16px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.chef-nameplate::before {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-inline-end: 4px;
+  border-radius: 50%;
+  background: var(--chef-color);
+  content: "";
+}
+
 /* Overlay roots — NEVER block 3D orbit/click unless inside a card/panel */
 #hud-root,
 #modal-root {

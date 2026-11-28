@@ -377,6 +377,11 @@ interface PlayerTokenEntry {
   color: string;
   mesh: THREE.Group;
   ringMesh: THREE.Mesh;
+  nameplate: HTMLElement;
+  nameplateWidth: number;
+  nameplateHeight: number;
+  nameplateX: number;
+  nameplateY: number;
   logicalTile: number;
   inJail: boolean;
   bankrupt: boolean;
@@ -466,10 +471,19 @@ function getSlotWorldCoords(
 
 export class PieceController {
   public readonly group = new THREE.Group();
+  public readonly nameplates = document.createElement('div');
   private readonly entries = new Map<string, PlayerTokenEntry>();
   private activePlayerId: string | null = null;
   private onStepHop: (() => void) | null = null;
   private readonly spotlightRingGeo = new THREE.RingGeometry(0.42, 0.56, 28);
+  private readonly nameAnchor = new THREE.Vector3();
+  private readonly placedNameplates: PlayerTokenEntry[] = [];
+
+  constructor() {
+    this.nameplates.className = 'chef-nameplates';
+    this.nameplates.hidden = true;
+    this.nameplates.setAttribute('aria-hidden', 'true');
+  }
 
   public syncPlayers(
     state: GameState,
@@ -479,6 +493,7 @@ export class PieceController {
     this.onStepHop = options?.onStepHop ?? null;
     const startDelay = options?.startDelay ?? 0;
     const snap = options?.snap === true;
+    this.nameplates.hidden = state.status === 'lobby';
 
     const activeTurnPlayerId = state.turnOrder[state.currentTurnIndex] ?? null;
     this.activePlayerId = state.status === 'playing' ? activeTurnPlayerId : null;
@@ -522,6 +537,7 @@ export class PieceController {
       if (entry && entry.piece !== p.piece) {
         this.group.remove(entry.mesh);
         this.group.remove(entry.ringMesh);
+        entry.nameplate.remove();
         entry = undefined;
       }
 
@@ -544,12 +560,23 @@ export class PieceController {
         ringMesh.visible = false;
         this.group.add(ringMesh);
 
+        const nameplate = document.createElement('span');
+        nameplate.className = 'chef-nameplate';
+        nameplate.dir = 'auto';
+        nameplate.style.setProperty('--chef-color', p.color);
+        this.nameplates.append(nameplate);
+
         entry = {
           playerId: p.id,
           piece: p.piece,
           color: p.color,
           mesh,
           ringMesh,
+          nameplate,
+          nameplateWidth: 0,
+          nameplateHeight: 0,
+          nameplateX: 0,
+          nameplateY: 0,
           logicalTile: p.position,
           inJail: p.inJail,
           bankrupt: p.bankrupt,
@@ -563,6 +590,8 @@ export class PieceController {
         };
         this.entries.set(p.id, entry);
       }
+
+      if (entry.nameplate.textContent !== p.name) entry.nameplate.textContent = p.name;
 
       entry.bankrupt = p.bankrupt;
       entry.targetX = slot.x;
@@ -717,6 +746,7 @@ export class PieceController {
       if (!seenIds.has(id)) {
         this.group.remove(entry.mesh);
         this.group.remove(entry.ringMesh);
+        entry.nameplate.remove();
         this.entries.delete(id);
       }
     }
@@ -840,8 +870,67 @@ export class PieceController {
     return entry.mesh.position.clone();
   }
 
+  public positionNameplates(camera: THREE.Camera, width: number, height: number): void {
+    if (this.nameplates.hidden) return;
+
+    // Read badge sizes together, before updating their positions.
+    for (const entry of this.entries.values()) {
+      if (!entry.mesh.visible) continue;
+      entry.nameplateWidth = entry.nameplate.offsetWidth;
+      entry.nameplateHeight = entry.nameplate.offsetHeight;
+    }
+
+    const placed = this.placedNameplates;
+    placed.length = 0;
+    const anchor = this.nameAnchor;
+    const gap = 4;
+    for (const entry of this.entries.values()) {
+      const { mesh, nameplate, nameplateWidth, nameplateHeight } = entry;
+      if (!mesh.visible) {
+        nameplate.style.visibility = 'hidden';
+        continue;
+      }
+      anchor.copy(mesh.position);
+      anchor.y += 0.94 * mesh.scale.y;
+      anchor.project(camera);
+      if (Math.abs(anchor.x) > 1 || Math.abs(anchor.y) > 1 || Math.abs(anchor.z) > 1) {
+        nameplate.style.visibility = 'hidden';
+        continue;
+      }
+
+      const centeredX = Math.round((anchor.x + 1) * width * 0.5 - nameplateWidth * 0.5);
+      const x = THREE.MathUtils.clamp(centeredX, gap, width - nameplateWidth - gap);
+      let y = Math.round((1 - anchor.y) * height * 0.5 - nameplateHeight - gap);
+      // Nearby tokens share screen space, especially when everyone starts at GO.
+      // Restart after moving up so the badge cannot collide with an earlier one.
+      let i = 0;
+      while (i < placed.length) {
+        const other = placed[i];
+        if (
+          x < other.nameplateX + other.nameplateWidth + gap &&
+          x + nameplateWidth + gap > other.nameplateX &&
+          y < other.nameplateY + other.nameplateHeight + gap &&
+          y + nameplateHeight + gap > other.nameplateY
+        ) {
+          y = other.nameplateY - nameplateHeight - gap;
+          i = 0;
+        } else {
+          i++;
+        }
+      }
+      if (x !== entry.nameplateX || y !== entry.nameplateY) {
+        entry.nameplateX = x;
+        entry.nameplateY = y;
+        nameplate.style.transform = `translate(${x}px, ${y}px)`;
+      }
+      placed.push(entry);
+      nameplate.style.visibility = 'visible';
+    }
+  }
+
   public dispose(): void {
     this.spotlightRingGeo.dispose();
+    this.nameplates.remove();
   }
 }
 
