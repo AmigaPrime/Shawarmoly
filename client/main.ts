@@ -25,7 +25,10 @@ const CAMERA_LABELS: Record<CameraPreset, string> = {
 
 function readInitialRoomCode(): string | undefined {
   const params = new URLSearchParams(window.location.search);
-  const code = params.get('room')?.trim().toUpperCase();
+  const code = params
+    .get('room')
+    ?.toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
   return code ? code.slice(0, 4) : undefined;
 }
 
@@ -140,7 +143,7 @@ function bootstrap(): void {
   });
 
   const renderAll = (): void => {
-    lobby.render(gameState, playerId, initialRoomCode);
+    lobby.render(gameState, playerId, restoringRoomCode);
     if (gameState && playerId && gameState.status !== 'lobby') {
       hud.render(gameState, playerId, sound.isMuted(), cameraPreset, getAnimationStatus());
       document.body.classList.add('is-playing');
@@ -184,7 +187,6 @@ function bootstrap(): void {
   const leaveRoom = (): void => {
     resetTurnAnimation();
     network.send({ type: 'leaveRoom' });
-    network.clearSession();
     gameState = null;
     playerId = null;
     updateRoomUrl(null);
@@ -359,9 +361,10 @@ function bootstrap(): void {
     'minigameStarted',
   ]);
 
-  const network = new GameNetwork({
+  const network = new GameNetwork(initialRoomCode, {
     onJoined: ({ roomCode, playerId: joinedId, state }) => {
       resetTurnAnimation();
+      restoringRoomCode = null;
       playerId = joinedId;
       gameState = state;
       lobby.setConnecting(false);
@@ -447,18 +450,22 @@ function bootstrap(): void {
       }
     },
     onError: (message) => {
+      const wasRestoring = restoringRoomCode !== null;
+      restoringRoomCode = null;
       lobby.setConnecting(false);
       if (!gameState || gameState.status === 'lobby') {
         lobby.setError(message);
       } else {
         hud.showToast(message, 'danger');
       }
+      if (wasRestoring) renderAll();
     },
     onRoomExpired: (message) => {
       resetTurnAnimation();
+      restoringRoomCode = null;
       gameState = null;
       playerId = null;
-      updateRoomUrl(null);
+      if (!initialRoomCode) updateRoomUrl(null);
       modals.closeAll();
       scene.setSelectedTile(null);
       lobby.setConnecting(false);
@@ -472,8 +479,9 @@ function bootstrap(): void {
       }
     },
   });
+  let restoringRoomCode = network.savedRoomCode;
 
-  const lobby = new LobbyView(lobbyRoot, {
+  const lobby = new LobbyView(lobbyRoot, initialRoomCode, {
     onCreateRoom: (name: string, piece: PieceId, settings: Partial<GameSettings>) => {
       sound.playClick();
       lobby.setError(null);

@@ -58,7 +58,7 @@ export class LobbyView {
   private root: HTMLElement;
   private callbacks: LobbyCallbacks;
 
-  private mode: 'hidden' | 'landing' | 'waiting' = 'hidden';
+  private mode: 'hidden' | 'landing' | 'restoring' | 'waiting' = 'hidden';
   private activeTab: 'create' | 'join' = 'create';
   private chefName: string = getDefaultChefName();
   private selectedPiece: PieceId = 'chef-hat';
@@ -75,7 +75,6 @@ export class LobbyView {
   private connecting = false;
   private lastState: GameState | null = null;
   private lastPlayerId: string | null = null;
-  private initializedInitialCode = false;
   private copiedInvite = false;
 
   // Persistent landing elements so typing never loses focus
@@ -84,26 +83,18 @@ export class LobbyView {
   private landingErrorBox: HTMLElement | null = null;
   private landingSubmitButtons: HTMLButtonElement[] = [];
 
-  constructor(root: HTMLElement, callbacks: LobbyCallbacks) {
+  constructor(root: HTMLElement, invitedRoom: string | undefined, callbacks: LobbyCallbacks) {
     this.root = root;
     this.callbacks = callbacks;
+    if (invitedRoom) {
+      this.roomCodeInput = invitedRoom;
+      this.activeTab = 'join';
+    }
   }
 
-  render(state: GameState | null, playerId: string | null, initialRoomCode?: string): void {
+  render(state: GameState | null, playerId: string | null, restoringRoomCode: string | null): void {
     this.lastState = state;
     this.lastPlayerId = playerId;
-
-    if (!this.initializedInitialCode && initialRoomCode) {
-      const cleaned = initialRoomCode
-        .toUpperCase()
-        .replace(/[^A-Z0-9]/g, '')
-        .slice(0, 4);
-      if (cleaned) {
-        this.roomCodeInput = cleaned;
-        this.activeTab = 'join';
-      }
-      this.initializedInitialCode = true;
-    }
 
     if (state !== null && state.status !== 'lobby') {
       if (this.mode !== 'hidden') {
@@ -116,6 +107,22 @@ export class LobbyView {
     }
 
     this.root.classList.remove('is-hidden');
+
+    if (!state && restoringRoomCode) {
+      if (this.mode !== 'restoring') {
+        this.mode = 'restoring';
+        this.clearLandingRefs();
+        this.root.innerHTML = `
+          <div class="lobby-backdrop">
+            <div class="lobby-shell lobby-shell-restoring" role="status">
+              <strong>Resuming kitchen ${escapeHtml(restoringRoomCode)}…</strong>
+              <p class="lobby-tagline">Reconnecting to your seat.</p>
+            </div>
+          </div>
+        `;
+      }
+      return;
+    }
 
     if (state === null) {
       if (this.mode !== 'landing') {

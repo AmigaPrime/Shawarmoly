@@ -8,11 +8,53 @@ const HTTP_RESUME_TIMEOUT_MS = 10_000;
 
 type ResumeRequest = Extract<ClientMessage, { type: 'joinRoom' }> & { reconnectToken: string };
 
-export interface SavedSession {
+interface SavedSession {
   roomCode: string;
   playerName: string;
   reconnectToken: string;
-  schemaVersion?: number;
+  schemaVersion: number;
+}
+
+function roomSessionKey(roomCode: string): string {
+  return `${SESSION_STORAGE_KEY}:${roomCode}`;
+}
+
+type SessionStorageArea = 'sessionStorage' | 'localStorage';
+
+function readSession(area: SessionStorageArea, key: string): SavedSession | null {
+  try {
+    const raw = window[area].getItem(key);
+    if (!raw) return null;
+    const session = JSON.parse(raw) as Partial<SavedSession> | null;
+    if (
+      session?.schemaVersion === GAME_SCHEMA_VERSION &&
+      typeof session.roomCode === 'string' &&
+      typeof session.playerName === 'string' &&
+      typeof session.reconnectToken === 'string' &&
+      session.reconnectToken
+    ) {
+      return session as SavedSession;
+    }
+  } catch {
+    // Storage is unavailable or the entry could not be parsed.
+  }
+  return null;
+}
+
+function writeSession(area: SessionStorageArea, key: string, value: string): void {
+  try {
+    window[area].setItem(key, value);
+  } catch {
+    // The other storage area may still be available.
+  }
+}
+
+function removeSession(area: SessionStorageArea, key: string, token: string): void {
+  try {
+    if (readSession(area, key)?.reconnectToken === token) window[area].removeItem(key);
+  } catch {
+    // Ignore storage errors.
+  }
 }
 
 export interface NetworkHandlers {
@@ -76,14 +118,27 @@ export class GameNetwork {
   private manualDisconnect = false;
   private lastPlayerName = '';
   private activeInRoom = false;
+  private savedSession: SavedSession | null;
 
   private httpRoomCode: string | null = null;
   private httpPlayerId: string | null = null;
   private httpReconnectToken: string | null = null;
   private httpVersion = 0;
 
-  constructor(handlers: NetworkHandlers) {
+  constructor(invitedRoom: string | undefined, handlers: NetworkHandlers) {
     this.handlers = handlers;
+    const tabSeat = readSession('sessionStorage', SESSION_STORAGE_KEY);
+    // A tab's own seat takes precedence. Only an explicit invite can use the browser's room seat.
+    if (!invitedRoom || tabSeat?.roomCode === invitedRoom) {
+      this.savedSession = tabSeat;
+    } else {
+      const roomSeat = readSession('localStorage', roomSessionKey(invitedRoom));
+      this.savedSession = roomSeat?.roomCode === invitedRoom ? roomSeat : null;
+    }
+  }
+
+  get savedRoomCode(): string | null {
+    return this.savedSession?.roomCode ?? null;
   }
 
   connect(): void {
@@ -148,13 +203,8 @@ export class GameNetwork {
     if (this.queue.some((msg) => msg.type === 'createRoom' || msg.type === 'joinRoom')) {
       return null;
     }
-    const saved = this.getSavedSession();
+    const saved = this.savedSession;
     if (!saved) return null;
-    const invitedRoom = new URLSearchParams(window.location.search)
-      .get('room')
-      ?.trim()
-      .toUpperCase();
-    if (invitedRoom && invitedRoom !== saved.roomCode) return null;
     return {
       type: 'joinRoom',
       roomCode: saved.roomCode,
@@ -222,7 +272,7 @@ export class GameNetwork {
           this.activeInRoom = true;
           const me = parsed.state.players.find((p) => p.id === parsed.playerId);
           const resolvedName =
-            me?.name || this.lastPlayerName || this.getSavedSession()?.playerName || 'Chef';
+            me?.name || this.lastPlayerName || this.savedSession?.playerName || 'Chef';
           this.saveSession(parsed.roomCode, resolvedName, parsed.reconnectToken);
           this.handlers.onJoined({
             roomCode: parsed.roomCode,
@@ -407,7 +457,7 @@ export class GameNetwork {
 
           const me = data.state.players.find((p) => p.id === data.joined!.playerId);
           const resolvedName =
-            me?.name || this.lastPlayerName || this.getSavedSession()?.playerName || 'Chef';
+            me?.name || this.lastPlayerName || this.savedSession?.playerName || 'Chef';
           this.saveSession(data.joined.roomCode, resolvedName, data.joined.reconnectToken);
           this.startHttpPolling();
 
@@ -521,50 +571,25 @@ export class GameNetwork {
     }
   }
 
-  saveSession(roomCode: string, playerName: string, reconnectToken: string): void {
-    try {
-      const payload: SavedSession = {
-        roomCode,
-        playerName,
-        reconnectToken,
-        schemaVersion: GAME_SCHEMA_VERSION,
-      };
-      sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(payload));
-    } catch {
-      // Ignore storage errors
-    }
+  private saveSession(roomCode: string, playerName: string, reconnectToken: string): void {
+    this.savedSession = {
+      roomCode,
+      playerName,
+      reconnectToken,
+      schemaVersion: GAME_SCHEMA_VERSION,
+    };
+    const payload = JSON.stringify(this.savedSession);
+    writeSession('sessionStorage', SESSION_STORAGE_KEY, payload);
+    writeSession('localStorage', roomSessionKey(roomCode), payload);
   }
 
-  getSavedSession(): SavedSession | null {
-    try {
-      const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw) as Partial<SavedSession>;
-      if (parsed.schemaVersion !== GAME_SCHEMA_VERSION) {
-        this.clearSession();
-        return null;
-      }
-      if (parsed.roomCode && parsed.playerName && parsed.reconnectToken) {
-        return {
-          roomCode: parsed.roomCode,
-          playerName: parsed.playerName,
-          reconnectToken: parsed.reconnectToken,
-          schemaVersion: parsed.schemaVersion,
-        };
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  }
-
-  clearSession(): void {
+  private clearSession(): void {
+    const seat = this.savedSession;
+    this.savedSession = null;
     this.activeInRoom = false;
-    try {
-      sessionStorage.removeItem(SESSION_STORAGE_KEY);
-    } catch {
-      // Ignore storage errors
-    }
+    if (!seat) return;
+    removeSession('sessionStorage', SESSION_STORAGE_KEY, seat.reconnectToken);
+    removeSession('localStorage', roomSessionKey(seat.roomCode), seat.reconnectToken);
   }
 
   disconnect(): void {
