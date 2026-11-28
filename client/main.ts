@@ -4,6 +4,7 @@ import { getTile } from '../shared/boardData';
 import { CURRENCY_SYMBOL } from '../shared/constants';
 import type { GameEvent, GameSettings, GameState, PieceId, TradeOffer } from '../shared/types';
 import { SoundEngine } from './audio';
+import { MizrahiRadio } from './music';
 import { GameNetwork } from './network';
 import { type CameraPreset, ShawarmolyScene } from './three/sceneManager';
 import { type AnimationHudStatus, HudView } from './ui/hud';
@@ -49,8 +50,9 @@ function bootstrap(): void {
   const lobbyRoot = document.getElementById('lobby-root');
   const hudRoot = document.getElementById('hud-root');
   const modalRoot = document.getElementById('modal-root');
+  const radioRoot = document.getElementById('radio-root');
 
-  if (!sceneContainer || !lobbyRoot || !hudRoot || !modalRoot) {
+  if (!sceneContainer || !lobbyRoot || !hudRoot || !modalRoot || !radioRoot) {
     throw new Error('Required root DOM containers are missing from index.html');
   }
 
@@ -68,6 +70,7 @@ function bootstrap(): void {
   let safetyReleaseTimer: number | null = null;
 
   const sound = new SoundEngine();
+  const radio = new MizrahiRadio(radioRoot);
 
   const clearSafetyTimer = (): void => {
     if (safetyReleaseTimer !== null) {
@@ -589,6 +592,7 @@ function bootstrap(): void {
   });
 
   window.addEventListener('beforeunload', () => {
+    radio.dispose();
     scene.dispose();
   });
 

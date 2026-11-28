@@ -1431,3 +1431,465 @@ body {
     grid-template-columns: repeat(2, 1fr);
   }
 }
+
+/* ==========================================================================
+   90s Mizrahi FM Background Radio Widget (Floating Bottom-Right)
+   ========================================================================== */
+
+#radio-root {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  pointer-events: none;
+}
+
+.radio-widget {
+  position: fixed;
+  right: 14px;
+  bottom: 14px;
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
+/* Always-mounted YouTube IFrame host (NEVER display: none so audio is never throttled) */
+.radio-player-shell {
+  position: fixed;
+  width: 200px;
+  height: 112px;
+  opacity: 0.001;
+  pointer-events: none;
+  bottom: 0;
+  right: 0;
+  z-index: -1;
+  overflow: hidden;
+}
+
+.radio-player-shell iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+.radio-player-shell.is-visible {
+  position: relative;
+  width: 240px;
+  height: 135px;
+  opacity: 1;
+  pointer-events: auto;
+  bottom: auto;
+  right: auto;
+  z-index: 1;
+  margin: 0 auto 10px;
+  border: var(--border-chunky);
+  border-radius: 14px;
+  background: #140b06;
+  box-shadow: 0 3px 0 var(--espresso);
+}
+
+/* Expandable Radio Drawer (opens upward above pill; kept un-collapsed via zero-box when closed) */
+.radio-drawer {
+  width: 0;
+  height: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.radio-drawer-head,
+.radio-drawer-body {
+  display: none;
+}
+
+.radio-drawer.is-open {
+  width: min(312px, calc(100vw - 28px));
+  height: auto;
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
+  padding: 12px;
+  background: linear-gradient(180deg, #fffaf0 0%, #fef3d8 100%);
+  border: var(--border-chunky);
+  border-radius: 20px;
+  box-shadow: var(--shadow-card);
+  pointer-events: auto;
+  animation: popIn 0.18s cubic-bezier(0.22, 1.25, 0.36, 1);
+}
+
+.radio-drawer.is-open .radio-drawer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.radio-drawer.is-open .radio-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.radio-drawer-brand {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.radio-station-tag {
+  font-family: var(--font-display);
+  font-weight: 900;
+  font-size: 0.92rem;
+  letter-spacing: 0.03em;
+  color: var(--espresso);
+}
+
+.radio-drawer-status {
+  font-size: 0.76rem;
+  font-weight: 800;
+  color: var(--espresso-soft);
+}
+
+.radio-drawer-status.is-error {
+  color: var(--paprika-dark);
+}
+
+.radio-controls-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.radio-ctrl-btn {
+  padding: 6px 10px;
+}
+
+.radio-ctrl-play {
+  flex: 1;
+}
+
+.radio-video-btn.is-active {
+  background: var(--turmeric);
+}
+
+.radio-volume-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #fff;
+  border: 2.5px solid var(--espresso);
+  border-radius: 13px;
+}
+
+.radio-volume-slider {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--saffron);
+  cursor: pointer;
+}
+
+.radio-volume-val {
+  font-family: var(--font-display);
+  font-weight: 800;
+  font-size: 0.78rem;
+  min-width: 34px;
+  text-align: right;
+  color: var(--espresso);
+}
+
+.radio-playlist {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 184px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.radio-track-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 2.5px solid var(--espresso);
+  border-radius: 12px;
+  background: #fff;
+  color: var(--espresso);
+  font-family: var(--font-body);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 2px 0 var(--espresso);
+  transition: transform 0.08s ease, background 0.12s ease;
+}
+
+.radio-track-item:hover {
+  transform: translateY(-1px);
+  background: var(--cream);
+}
+
+.radio-track-item.is-active {
+  background: var(--turmeric);
+}
+
+.radio-track-badge {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 2px solid var(--espresso);
+  background: var(--toum);
+  font-size: 0.65rem;
+  font-weight: 900;
+  letter-spacing: 0.03em;
+}
+
+.radio-track-item.is-active .radio-track-badge {
+  background: var(--saffron);
+  color: #fff;
+}
+
+.radio-track-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.radio-track-title {
+  font-size: 0.8rem;
+  font-weight: 900;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.radio-track-artist {
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: var(--espresso-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.radio-track-indicator {
+  flex-shrink: 0;
+  font-weight: 900;
+  font-size: 0.88rem;
+  opacity: 0.3;
+}
+
+.radio-track-item.is-active .radio-track-indicator {
+  opacity: 1;
+}
+
+.radio-track-item.is-playing .radio-track-indicator {
+  color: var(--paprika-dark);
+  animation: bounceSlow 0.9s ease-in-out infinite;
+}
+
+.radio-custom-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.radio-custom-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  font-size: 0.82rem;
+  border-radius: 12px;
+}
+
+.radio-custom-play {
+  flex-shrink: 0;
+}
+
+/* Compact Collapsed Pill */
+.radio-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 262px;
+  max-width: calc(100vw - 28px);
+  padding: 6px 8px;
+  background: linear-gradient(180deg, #fffaf0 0%, #fef3c7 100%);
+  border: var(--border-chunky);
+  border-radius: 999px;
+  box-shadow: var(--shadow-cartoon);
+  pointer-events: auto;
+}
+
+.radio-pill-play {
+  position: relative;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 36px;
+  height: 34px;
+  padding: 0 9px;
+  border: 2.5px solid var(--espresso);
+  border-radius: 999px;
+  background: linear-gradient(180deg, #fb923c 0%, var(--saffron) 100%);
+  color: #fff;
+  font-family: var(--font-display);
+  font-weight: 900;
+  font-size: 0.88rem;
+  cursor: pointer;
+  box-shadow: 0 2px 0 var(--espresso);
+  transition: transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+.radio-pill-play:active {
+  transform: translateY(2px);
+  box-shadow: none;
+}
+
+.radio-pill-play.is-playing {
+  background: linear-gradient(180deg, #4ade80 0%, var(--mint) 100%);
+  color: #062812;
+}
+
+/* Animated Equalizer Bars */
+.radio-eq {
+  display: none;
+  align-items: flex-end;
+  gap: 2px;
+  height: 12px;
+}
+
+.radio-eq.is-active {
+  display: inline-flex;
+}
+
+.radio-eq-bar {
+  width: 3px;
+  height: 4px;
+  border-radius: 2px;
+  background: currentColor;
+  animation: radioEqPulse 0.7s ease-in-out infinite alternate;
+}
+
+.radio-eq-bar:nth-child(2) {
+  animation-delay: 0.18s;
+}
+
+.radio-eq-bar:nth-child(3) {
+  animation-delay: 0.36s;
+}
+
+.radio-pill-info {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.radio-pill-station {
+  font-family: var(--font-display);
+  font-weight: 900;
+  font-size: 0.68rem;
+  line-height: 1.05;
+  letter-spacing: 0.04em;
+  color: var(--saffron-dark);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.radio-pill-track {
+  font-size: 0.78rem;
+  font-weight: 800;
+  line-height: 1.18;
+  color: var(--espresso);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.radio-icon-btn {
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 2px solid var(--espresso);
+  background: #fff;
+  color: var(--espresso);
+  font-size: 0.85rem;
+  font-weight: 900;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 2px 0 var(--espresso);
+  transition: transform 0.08s ease, background 0.12s ease;
+}
+
+.radio-icon-btn:hover {
+  background: var(--toum);
+}
+
+.radio-icon-btn:active {
+  transform: translateY(2px);
+  box-shadow: none;
+}
+
+.radio-icon-btn.is-active {
+  background: var(--turmeric);
+}
+
+@keyframes radioEqPulse {
+  0% {
+    height: 4px;
+  }
+  100% {
+    height: 12px;
+  }
+}
+
+@media (max-width: 560px) {
+  .radio-widget {
+    right: 8px;
+    bottom: 8px;
+  }
+
+  .radio-pill {
+    width: 212px;
+    max-width: calc(100vw - 16px);
+    gap: 5px;
+    padding: 5px 6px;
+  }
+
+  .radio-pill-play {
+    min-width: 32px;
+    height: 30px;
+    padding: 0 7px;
+    font-size: 0.78rem;
+  }
+
+  .radio-pill-station {
+    font-size: 0.6rem;
+  }
+
+  .radio-pill-track {
+    font-size: 0.72rem;
+  }
+
+  .radio-icon-btn {
+    width: 26px;
+    height: 26px;
+    font-size: 0.76rem;
+  }
+
+  .radio-drawer.is-open {
+    width: min(300px, calc(100vw - 16px));
+    max-height: calc(100vh - 82px);
+    padding: 10px;
+  }
+}
