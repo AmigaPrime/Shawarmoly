@@ -67,6 +67,7 @@ export class LobbyView {
     startingCash: DEFAULT_STARTING_CASH,
     freeParkingPot: true,
     doubleGoBonus: false,
+    roguelikeMode: true,
   };
 
   private errorMsg: string | null = null;
@@ -215,6 +216,10 @@ export class LobbyView {
                     <span>✨ Double Tahana Merkazit GO (${CURRENCY_SYMBOL}400 exact land)</span>
                     <input type="checkbox" id="landing-go-toggle" />
                   </label>
+                  <label class="toggle-line toggle-line-roguelike">
+                    <span>⚡ Hades Roguelike Mode (God Boons &amp; Hafla Heat)</span>
+                    <input type="checkbox" id="landing-roguelike-toggle" />
+                  </label>
                 </div>
                 <button type="button" id="btn-create-room" class="btn btn-primary btn-lg" style="width: 100%;">
                   🍳 Open New Kitchen Room
@@ -334,6 +339,14 @@ export class LobbyView {
       goToggle.checked = this.createSettings.doubleGoBonus;
       goToggle.addEventListener('change', () => {
         this.createSettings.doubleGoBonus = goToggle.checked;
+      });
+    }
+
+    const roguelikeToggle = this.root.querySelector<HTMLInputElement>('#landing-roguelike-toggle');
+    if (roguelikeToggle) {
+      roguelikeToggle.checked = this.createSettings.roguelikeMode;
+      roguelikeToggle.addEventListener('change', () => {
+        this.createSettings.roguelikeMode = roguelikeToggle.checked;
       });
     }
 
@@ -556,6 +569,15 @@ export class LobbyView {
                     ${isHost ? '' : 'disabled'}
                   />
                 </label>
+                <label class="toggle-line toggle-line-roguelike">
+                  <span>⚡ Hades Roguelike Mode (God Boons &amp; Hafla Heat)</span>
+                  <input
+                    type="checkbox"
+                    id="wait-roguelike-toggle"
+                    ${state.settings.roguelikeMode ? 'checked' : ''}
+                    ${isHost ? '' : 'disabled'}
+                  />
+                </label>
               </div>
             </div>
           </div>
@@ -643,6 +665,16 @@ export class LobbyView {
         if (isHost) {
           this.callbacks.onUpdateSettings({
             doubleGoBonus: (e.target as HTMLInputElement).checked,
+          });
+        }
+      });
+
+    this.root
+      .querySelector<HTMLInputElement>('#wait-roguelike-toggle')
+      ?.addEventListener('change', (e) => {
+        if (isHost) {
+          this.callbacks.onUpdateSettings({
+            roguelikeMode: (e.target as HTMLInputElement).checked,
           });
         }
       });

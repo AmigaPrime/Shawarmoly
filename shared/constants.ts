@@ -20,6 +20,11 @@ export const AUCTION_DURATION_MS = 18000;
 export const AUCTION_EXTEND_MS = 7000;
 export const BOT_ACTION_DELAY_MS = 750;
 
+export const MAX_REROLL_TOKENS = 3;
+export const STARTING_REROLL_TOKENS = 1;
+export const BOON_REROLLS_PER_OFFER = 1;
+export const HEAT_RENT_STEP = 0.1;
+
 export const PIECE_CATALOG: readonly PieceDefinition[] = [
   { id: 'chef-hat', name: "Shani's Toque", color: '#ef4444', emoji: '👨‍🍳' },
   { id: 'shawarma-spit', name: 'HaTikva Spit', color: '#f97316', emoji: '🥙' },

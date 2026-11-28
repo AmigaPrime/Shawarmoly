@@ -1,5 +1,12 @@
 import { getTile } from '../../shared/boardData';
-import { COLOR_GROUP_HEX, CURRENCY_SYMBOL, JAIL_BAIL, PIECE_CATALOG } from '../../shared/constants';
+import { BOON_GODS, RARITY_META } from '../../shared/boons';
+import {
+  COLOR_GROUP_HEX,
+  CURRENCY_SYMBOL,
+  HEAT_RENT_STEP,
+  JAIL_BAIL,
+  PIECE_CATALOG,
+} from '../../shared/constants';
 import type { GameState, PlayerState } from '../../shared/types';
 import type { CameraPreset } from '../three/sceneManager';
 
@@ -11,6 +18,7 @@ export interface AnimationHudStatus {
 
 export interface HudCallbacks {
   onRollDice(): void;
+  onRerollDice(): void;
   onBuyProperty(): void;
   onDeclineProperty(): void;
   onEndTurn(): void;
@@ -19,6 +27,7 @@ export interface HudCallbacks {
   onDeclareBankruptcy(): void;
   onOpenPortfolio(): void;
   onOpenTrade(): void;
+  onOpenBoons(playerId?: string): void;
   onOpenHelp(): void;
   onCycleCamera(): void;
   onToggleMute(): void;
@@ -79,7 +88,7 @@ export class HudView {
 
     const turnBannerInfo = animationStatus
       ? escapeHtml(animationStatus.message)
-      : this.getTurnBannerText(state, currentPlayer, isMyTurn, inDebt);
+      : this.getTurnBannerText(state, playerId, currentPlayer, isMyTurn, inDebt);
 
     const diceHtml =
       animationStatus && animationStatus.phase === 'rolling' && !animationStatus.diceRevealed
@@ -97,6 +106,21 @@ export class HudView {
       ? `<div class="hud-pill hud-pot-pill" title="Free Amba &amp; Chips Pot">
           <span>🥭 Amba Pot: ${CURRENCY_SYMBOL}${state.freeParkingPot.toLocaleString()}</span>
         </div>`
+      : '';
+
+    const heatRentBonusPct = Math.max(0, Math.round((state.heatLevel - 1) * HEAT_RENT_STEP * 100));
+    const mutatorTooltip = state.activeMutator
+      ? `${state.activeMutator.name}: ${state.activeMutator.description} • +${heatRentBonusPct}% global rent`
+      : `Hafla Heat Lv.${state.heatLevel} • +${heatRentBonusPct}% global rent`;
+    const heatHtml = state.settings.roguelikeMode
+      ? `<button type="button" class="hud-heat-pill" id="hud-heat-pill" title="${escapeHtml(mutatorTooltip)}">
+          <span class="hud-heat-level">🔥 Heat ${state.heatLevel}</span>
+          ${
+            state.activeMutator
+              ? `<span class="hud-mutator-tag" style="border-color: ${state.activeMutator.color};">${state.activeMutator.emoji} ${escapeHtml(state.activeMutator.name)}</span>`
+              : ''
+          }
+        </button>`
       : '';
 
     // Group owned tiles per player
@@ -131,6 +155,26 @@ export class HudView {
             ? `<span style="font-size:0.68rem;font-weight:800;">+${ownedIndices.length - 14}</span>`
             : '';
 
+        const boonsHtml =
+          p.boons.length > 0
+            ? `<span class="player-boon-chips">
+                ${p.boons
+                  .slice(0, 4)
+                  .map((b) => {
+                    const god = BOON_GODS[b.godId];
+                    const tip = `${b.name} (${RARITY_META[b.rarity].label}): ${b.description}`;
+                    return `<span class="boon-mini-chip" style="background: ${god.color};" title="${escapeHtml(tip)}">${god.emoji}</span>`;
+                  })
+                  .join('')}
+                ${p.boons.length > 4 ? `<span class="boon-chip-more">+${p.boons.length - 4}</span>` : ''}
+              </span>`
+            : '';
+
+        const dashHtml =
+          p.rerollTokens > 0
+            ? `<span class="badge badge-dash" title="Fated Dash Reroll Tokens">⚡${p.rerollTokens}</span>`
+            : '';
+
         return `
           <button
             type="button"
@@ -151,6 +195,8 @@ export class HudView {
                 ${p.inJail ? '<span class="badge badge-jail">🚨 Audit</span>' : ''}
                 ${p.bankrupt ? '<span class="badge badge-bankrupt">Bankrupt</span>' : ''}
                 ${p.getOutOfJailCards > 0 ? `<span class="badge">🃏×${p.getOutOfJailCards}</span>` : ''}
+                ${dashHtml}
+                ${boonsHtml}
                 <span class="prop-dots">${dotsHtml}${extraDots}</span>
               </div>
             </div>
@@ -186,6 +232,7 @@ export class HudView {
             🏷️ ${escapeHtml(state.roomCode)} 📋
           </button>
           ${potHtml}
+          ${heatHtml}
         </div>
 
         <div class="hud-top-center">
@@ -223,7 +270,7 @@ export class HudView {
       </div>
     `;
 
-    this.bindEvents();
+    this.bindEvents(playerId);
   }
 
   showToast(message: string, tone: 'info' | 'money' | 'danger' | 'card' | 'win' = 'info'): void {
@@ -268,6 +315,7 @@ export class HudView {
 
   private getTurnBannerText(
     state: GameState,
+    playerId: string,
     currentPlayer: PlayerState | null,
     isMyTurn: boolean,
     inDebt: boolean,
@@ -277,6 +325,13 @@ export class HudView {
       return winner
         ? `👑 ${escapeHtml(winner.name)} rules the Shawarma Empire!`
         : '👑 Match Finished!';
+    }
+    if (state.phase === 'choosingBoon' && state.pendingBoon) {
+      if (state.pendingBoon.playerId === playerId) {
+        return '⚡ Choose your Shawarma God Boon!';
+      }
+      const chooser = state.players.find((p) => p.id === state.pendingBoon?.playerId);
+      return `⚡ ${escapeHtml(chooser?.name ?? currentPlayer?.name ?? 'Chef')} is receiving a Shawarma Blessing...`;
     }
     if (inDebt && state.debt) {
       return `💸 You owe ${CURRENCY_SYMBOL}${state.debt.amountOwed.toLocaleString()}! Sell/mortgage or declare bankruptcy`;
@@ -386,11 +441,33 @@ export class HudView {
       `);
     }
 
+    if (
+      isMyTurn &&
+      state.settings.roguelikeMode &&
+      !me.inJail &&
+      me.rerollTokens > 0 &&
+      (state.phase === 'postRoll' || state.phase === 'awaitingBuyDecision')
+    ) {
+      buttons.push(`
+        <button type="button" class="btn btn-fated-dash btn-lg" id="dock-fated-dash" title="Spend 1 Fated Dash to reroll your dice!">
+          ⚡ FATED DASH (${me.rerollTokens})
+        </button>
+      `);
+    }
+
     buttons.push(`
       <button type="button" class="btn btn-gold" id="dock-empire">
         🏪 EMPIRE (${myOwnedCount})
       </button>
     `);
+
+    if (state.settings.roguelikeMode) {
+      buttons.push(`
+        <button type="button" class="btn btn-boons" id="dock-boons">
+          ✨ BOONS (${me.boons.length})
+        </button>
+      `);
+    }
 
     const canTrade = state.phase !== 'auction' && state.activeTrade === null;
     buttons.push(`
@@ -410,11 +487,14 @@ export class HudView {
     return buttons.join('');
   }
 
-  private bindEvents(): void {
+  private bindEvents(playerId: string): void {
     if (!this.shellEl) return;
 
     this.shellEl.querySelector('#hud-copy-room')?.addEventListener('click', () => {
       this.callbacks.onCopyRoomCode();
+    });
+    this.shellEl.querySelector('#hud-heat-pill')?.addEventListener('click', () => {
+      this.callbacks.onOpenBoons(playerId);
     });
     this.shellEl.querySelector('#hud-camera')?.addEventListener('click', () => {
       this.callbacks.onCycleCamera();
@@ -441,6 +521,9 @@ export class HudView {
     this.shellEl.querySelector('#dock-roll')?.addEventListener('click', () => {
       this.callbacks.onRollDice();
     });
+    this.shellEl.querySelector('#dock-fated-dash')?.addEventListener('click', () => {
+      this.callbacks.onRerollDice();
+    });
     this.shellEl.querySelector('#dock-bail')?.addEventListener('click', () => {
       this.callbacks.onPayBail();
     });
@@ -458,6 +541,9 @@ export class HudView {
     });
     this.shellEl.querySelector('#dock-empire')?.addEventListener('click', () => {
       this.callbacks.onOpenPortfolio();
+    });
+    this.shellEl.querySelector('#dock-boons')?.addEventListener('click', () => {
+      this.callbacks.onOpenBoons(playerId);
     });
     this.shellEl.querySelector('#dock-trade')?.addEventListener('click', () => {
       this.callbacks.onOpenTrade();

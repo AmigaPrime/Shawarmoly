@@ -490,7 +490,12 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
           ...p1,
           message: {
             type: 'updateSettings',
-            settings: { startingCash: 1600, freeParkingPot: true, doubleGoBonus: false },
+            settings: {
+              startingCash: 1600,
+              freeParkingPot: true,
+              doubleGoBonus: false,
+              roguelikeMode: true,
+            },
           },
         })
       ).status,
@@ -628,6 +633,9 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
       },
       { type: 'respondTrade', tradeId: 'x', accept: false },
       { type: 'cancelTrade', tradeId: 'x' },
+      { type: 'chooseBoon', boonId: 'x' },
+      { type: 'rerollBoons' },
+      { type: 'rerollDice' },
       { type: 'endTurn' },
     ] as ClientMessage[]) {
       await postAction({ roomCode: gCode, ...gp1, message: msg });
@@ -787,5 +795,53 @@ describe('api/index.ts & server/httpApi.ts Comprehensive Coverage', () => {
     bRec5.nextBotActionAt = 0;
     await store.set(bCode, bRec5);
     await fetch(`${base}/api/state?roomCode=${bCode}&since=0`);
+
+    // 4) Lazy bot choosingBoon via GET /api/state (bot chooses -> preRoll; human choosing -> returns null)
+    const bRec6 = (await store.get(bCode))!;
+    bRec6.state.activeTrade = null;
+    bRec6.state.phase = 'choosingBoon';
+    bRec6.state.pendingBoon = {
+      playerId: botXId,
+      reason: 'Bot Blessing',
+      choices: [
+        {
+          id: 'rentBoost:rare:1',
+          effectId: 'rentBoost',
+          godId: 'zohar',
+          rarity: 'rare',
+          name: 'Golden Cassette',
+          description: 'Collect +35% rent on all your properties.',
+          value: 35,
+        },
+      ],
+      rerollsLeft: 1,
+      resumePhase: 'preRoll',
+    };
+    bRec6.nextBotActionAt = 0;
+    await store.set(bCode, bRec6);
+    await fetch(`${base}/api/state?roomCode=${bCode}&since=0`);
+    expect((await store.get(bCode))!.state.phase).toBe('preRoll');
+
+    // Now bot is in preRoll -> next poll executes bot rollDice via getCurrentPlayer branch
+    const bRec6Roll = (await store.get(bCode))!;
+    bRec6Roll.state.currentTurnIndex = bRec6Roll.state.turnOrder.indexOf(botXId);
+    bRec6Roll.nextBotActionAt = 0;
+    await store.set(bCode, bRec6Roll);
+    await fetch(`${base}/api/state?roomCode=${bCode}&since=0`);
+    expect((await store.get(bCode))!.state.lastDice).not.toBeNull();
+
+    const bRec7 = (await store.get(bCode))!;
+    bRec7.state.phase = 'choosingBoon';
+    bRec7.state.pendingBoon = {
+      playerId: hb.playerId,
+      reason: 'Human Blessing',
+      choices: [],
+      rerollsLeft: 1,
+      resumePhase: 'preRoll',
+    };
+    bRec7.nextBotActionAt = 0;
+    await store.set(bCode, bRec7);
+    await fetch(`${base}/api/state?roomCode=${bCode}&since=0`);
+    expect((await store.get(bCode))!.state.phase).toBe('choosingBoon');
   });
 });

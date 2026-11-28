@@ -79,6 +79,79 @@ export interface PropertyState {
   mortgaged: boolean;
 }
 
+export type BoonGodId =
+  | 'zohar'
+  | 'ambaZeus'
+  | 'eyalShani'
+  | 'savtaRuthi'
+  | 'woltHermes'
+  | 'skhugAres';
+
+export type BoonRarity = 'common' | 'rare' | 'epic' | 'heroic';
+
+export type BoonEffectId =
+  | 'rentBoost'
+  | 'goBonus'
+  | 'passiveIncome'
+  | 'doublesLightning'
+  | 'taxSiphon'
+  | 'cardBonus'
+  | 'buildDiscount'
+  | 'pitaSurcharge'
+  | 'upgradedBoost'
+  | 'rentShield'
+  | 'auditImmunity'
+  | 'shukBargain'
+  | 'turboReroll'
+  | 'hubMaster'
+  | 'luckySeven'
+  | 'skhugCrit'
+  | 'passSteal'
+  | 'auctionRebate';
+
+export interface BoonGod {
+  id: BoonGodId;
+  name: string;
+  title: string;
+  quote: string;
+  color: string;
+  emoji: string;
+}
+
+export interface BoonInstance {
+  id: string;
+  effectId: BoonEffectId;
+  godId: BoonGodId;
+  rarity: BoonRarity;
+  name: string;
+  description: string;
+  value: number;
+}
+
+export type HaflaMutatorId =
+  | 'rushHour'
+  | 'ambaFlood'
+  | 'sherutStrike'
+  | 'haflaNight'
+  | 'auditBlitz'
+  | 'shukSale';
+
+export interface HaflaMutator {
+  id: HaflaMutatorId;
+  name: string;
+  description: string;
+  emoji: string;
+  color: string;
+}
+
+export interface PendingBoonChoice {
+  playerId: string;
+  reason: string;
+  choices: BoonInstance[];
+  rerollsLeft: number;
+  resumePhase: 'preRoll' | 'awaitingBuyDecision' | 'postRoll' | 'debt';
+}
+
 export interface PlayerState {
   id: string;
   name: string;
@@ -94,9 +167,18 @@ export interface PlayerState {
   getOutOfJailCards: number;
   bankrupt: boolean;
   doublesCount: number;
+  boons: BoonInstance[];
+  rerollTokens: number;
+  lapsCompleted: number;
 }
 
-export type TurnPhase = 'preRoll' | 'awaitingBuyDecision' | 'auction' | 'debt' | 'postRoll';
+export type TurnPhase =
+  | 'preRoll'
+  | 'choosingBoon'
+  | 'awaitingBuyDecision'
+  | 'auction'
+  | 'debt'
+  | 'postRoll';
 
 export interface AuctionState {
   tileIndex: number;
@@ -123,6 +205,7 @@ export interface GameSettings {
   startingCash: number;
   freeParkingPot: boolean;
   doubleGoBonus: boolean;
+  roguelikeMode: boolean;
 }
 
 export interface LogEntry {
@@ -175,6 +258,9 @@ export interface GameState {
   freeParkingPot: number;
   winnerId: string | null;
   logs: LogEntry[];
+  heatLevel: number;
+  activeMutator: HaflaMutator | null;
+  pendingBoon: PendingBoonChoice | null;
 }
 
 export interface GameEvent {
@@ -193,7 +279,13 @@ export interface GameEvent {
     | 'tradeCompleted'
     | 'bankrupt'
     | 'gameWon'
-    | 'toast';
+    | 'toast'
+    | 'boonOffered'
+    | 'boonChosen'
+    | 'critRent'
+    | 'lightningZap'
+    | 'haflaHeatUp'
+    | 'diceRerolled';
   playerId?: string;
   targetPlayerId?: string;
   tileIndex?: number;
@@ -235,6 +327,9 @@ export type ClientMessage =
   | { type: 'respondTrade'; tradeId: string; accept: boolean }
   | { type: 'cancelTrade'; tradeId: string }
   | { type: 'declareBankruptcy' }
+  | { type: 'chooseBoon'; boonId: string }
+  | { type: 'rerollBoons' }
+  | { type: 'rerollDice' }
   | { type: 'leaveRoom' }
   | { type: 'ping' };
 

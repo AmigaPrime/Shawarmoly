@@ -270,6 +270,41 @@ function bootstrap(): void {
           hud.showToast(`${nameOf(ev.playerId)} is the Shawarma Empire Tycoon!`, 'win');
           break;
         }
+        case 'boonOffered': {
+          sound.playBoonOffer();
+          if (ev.message) {
+            hud.showToast(ev.message, 'info');
+          }
+          break;
+        }
+        case 'boonChosen': {
+          sound.playBoonPick();
+          hud.showToast(ev.message ?? `${nameOf(ev.playerId)} claimed a Shawarma Boon!`, 'win');
+          break;
+        }
+        case 'critRent': {
+          sound.playCrit();
+          hud.showToast(
+            ev.message ? `🔥 CRITICAL RENT! ${ev.message}` : '🔥 CRITICAL RENT!',
+            'danger',
+          );
+          break;
+        }
+        case 'lightningZap': {
+          sound.playLightning();
+          hud.showToast(`⚡ ${ev.message ?? 'Amba lightning zapped rivals!'}`, 'money');
+          break;
+        }
+        case 'haflaHeatUp': {
+          sound.playHeatUp();
+          hud.showToast(`🔥 ${ev.message ?? `Hafla Heat rose to Lv.${state.heatLevel}!`}`, 'card');
+          break;
+        }
+        case 'diceRerolled': {
+          sound.playDice();
+          hud.showToast(`⚡ ${nameOf(ev.playerId)} used Fated Dash!`, 'info');
+          break;
+        }
         case 'toast': {
           if (ev.message) {
             hud.showToast(ev.message, 'info');
@@ -288,6 +323,10 @@ function bootstrap(): void {
     'gameWon',
     'auctionStarted',
     'toast',
+    'boonOffered',
+    'critRent',
+    'lightningZap',
+    'haflaHeatUp',
   ]);
 
   const network = new GameNetwork({
@@ -438,6 +477,10 @@ function bootstrap(): void {
       sound.playClick();
       network.send({ type: 'rollDice' });
     },
+    onRerollDice: () => {
+      sound.playClick();
+      network.send({ type: 'rerollDice' });
+    },
     onBuyProperty: () => {
       sound.playClick();
       network.send({ type: 'buyProperty' });
@@ -469,6 +512,10 @@ function bootstrap(): void {
     onOpenTrade: () => {
       sound.playClick();
       modals.openTradeComposer();
+    },
+    onOpenBoons: (targetId?: string) => {
+      sound.playClick();
+      modals.openBoonsInspector(targetId);
     },
     onOpenHelp: () => {
       sound.playClick();
@@ -562,6 +609,14 @@ function bootstrap(): void {
     onCloseTile: () => {
       sound.playClick();
       scene.setSelectedTile(null);
+    },
+    onChooseBoon: (boonId: string) => {
+      sound.playBoonPick();
+      network.send({ type: 'chooseBoon', boonId });
+    },
+    onRerollBoons: () => {
+      sound.playClick();
+      network.send({ type: 'rerollBoons' });
     },
   });
 

@@ -68,6 +68,19 @@ export class ShawarmolyScene {
   private disposed = false;
   private resizeObserver: ResizeObserver | null = null;
 
+  // Hafla Heat visual atmosphere state
+  private ambientLight!: THREE.AmbientLight;
+  private hemiLight!: THREE.HemisphereLight;
+  private sunLight!: THREE.DirectionalLight;
+  private readonly baseSkyColor = new THREE.Color(0xf9ebd4);
+  private readonly heatSkyColor = new THREE.Color(0xfde6c4);
+  private readonly baseSunColor = new THREE.Color(0xffe9bd);
+  private readonly heatSunColor = new THREE.Color(0xffd08a);
+  private readonly baseHemiGroundColor = new THREE.Color(0xd47948);
+  private readonly heatHemiGroundColor = new THREE.Color(0xe6683c);
+  private currentHeatFactor = 0;
+  private targetHeatFactor = 0;
+
   private readonly onPointerDownBound: (e: PointerEvent) => void;
   private readonly onPointerMoveBound: (e: PointerEvent) => void;
   private readonly onPointerUpBound: (e: PointerEvent) => void;
@@ -155,26 +168,26 @@ export class ShawarmolyScene {
   }
 
   private setupLighting(): void {
-    const ambient = new THREE.AmbientLight(0xfff1dc, 0.42);
-    this.scene.add(ambient);
+    this.ambientLight = new THREE.AmbientLight(0xfff1dc, 0.42);
+    this.scene.add(this.ambientLight);
 
-    const hemi = new THREE.HemisphereLight(0xfff7e6, 0xd47948, 1.05);
-    hemi.position.set(0, 18, 0);
-    this.scene.add(hemi);
+    this.hemiLight = new THREE.HemisphereLight(0xfff7e6, 0xd47948, 1.05);
+    this.hemiLight.position.set(0, 18, 0);
+    this.scene.add(this.hemiLight);
 
-    const sun = new THREE.DirectionalLight(0xffe9bd, 2.05);
-    sun.position.set(14, 22, 13);
-    sun.castShadow = true;
-    sun.shadow.mapSize.set(2048, 2048);
-    sun.shadow.camera.near = 2;
-    sun.shadow.camera.far = 55;
-    sun.shadow.camera.left = -15.5;
-    sun.shadow.camera.right = 15.5;
-    sun.shadow.camera.top = 15.5;
-    sun.shadow.camera.bottom = -15.5;
-    sun.shadow.bias = -0.0005;
-    sun.shadow.normalBias = 0.03;
-    this.scene.add(sun);
+    this.sunLight = new THREE.DirectionalLight(0xffe9bd, 2.05);
+    this.sunLight.position.set(14, 22, 13);
+    this.sunLight.castShadow = true;
+    this.sunLight.shadow.mapSize.set(2048, 2048);
+    this.sunLight.shadow.camera.near = 2;
+    this.sunLight.shadow.camera.far = 55;
+    this.sunLight.shadow.camera.left = -15.5;
+    this.sunLight.shadow.camera.right = 15.5;
+    this.sunLight.shadow.camera.top = 15.5;
+    this.sunLight.shadow.camera.bottom = -15.5;
+    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.normalBias = 0.03;
+    this.scene.add(this.sunLight);
 
     // Soft cool rim fill from opposite side for crisp cel-shaded silhouette separation
     const rimLight = new THREE.DirectionalLight(0xdbeafe, 0.45);
@@ -348,6 +361,11 @@ export class ShawarmolyScene {
 
   public spawnFloatingText(tileIndex: number, text: string, color = '#facc15'): void {
     const tf = getTileWorldTransform(tileIndex);
+    const nearbyRecent = this.popups.filter(
+      (p) =>
+        p.elapsed < 0.55 &&
+        Math.hypot(p.sprite.position.x - tf.x, p.sprite.position.z - tf.z) < 0.8,
+    ).length;
     const texture = createFloatingTextTexture(text, color);
     const material = new THREE.SpriteMaterial({
       map: texture,
@@ -356,10 +374,10 @@ export class ShawarmolyScene {
       depthTest: false,
     });
     const sprite = new THREE.Sprite(material);
-    const startY = TILE_TOP_Y + 1.55;
+    const startY = TILE_TOP_Y + 1.55 + nearbyRecent * 0.7;
     sprite.position.set(tf.x, startY, tf.z);
     sprite.scale.set(2.9, 0.92, 1);
-    sprite.renderOrder = 20;
+    sprite.renderOrder = 20 + nearbyRecent;
     this.scene.add(sprite);
 
     this.popups.push({
@@ -388,6 +406,12 @@ export class ShawarmolyScene {
     this.board.syncProperties(state);
     this.activeTurnPlayerId =
       state.status === 'playing' ? (state.turnOrder[state.currentTurnIndex] ?? null) : null;
+
+    const effectiveHeat =
+      state.status === 'lobby' || !state.settings.roguelikeMode
+        ? 1
+        : Math.max(1, state.heatLevel ?? 1);
+    this.targetHeatFactor = THREE.MathUtils.clamp((effectiveHeat - 1) / 2, 0, 1);
 
     if (state.status === 'lobby') {
       this.turnAnimActive = false;
@@ -420,6 +444,9 @@ export class ShawarmolyScene {
       this.lastDiceTimestamp = state.lastDice.rolledAt;
       rolledDice = [state.lastDice.die1, state.lastDice.die2];
     }
+
+    const getPlayerTile = (id?: string): number =>
+      id ? (state.players.find((p) => p.id === id)?.position ?? 0) : 0;
 
     const popupsToHandle: Array<{ tileIndex: number; text: string; color: string }> = [];
     if (events) {
@@ -461,6 +488,36 @@ export class ShawarmolyScene {
             tileIndex: ev.tileIndex,
             text: `SOLD ${CURRENCY_SYMBOL}${ev.amount ?? 0}!`,
             color: '#38bdf8',
+          });
+        } else if (ev.type === 'boonChosen') {
+          popupsToHandle.push({
+            tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
+            text: '👑 BOON!',
+            color: '#facc15',
+          });
+        } else if (ev.type === 'critRent') {
+          popupsToHandle.push({
+            tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
+            text: `🔥 2× CRIT! -${CURRENCY_SYMBOL}${ev.amount ?? 0}`,
+            color: '#ef4444',
+          });
+        } else if (ev.type === 'lightningZap') {
+          popupsToHandle.push({
+            tileIndex: ev.tileIndex ?? getPlayerTile(ev.targetPlayerId ?? ev.playerId),
+            text: `⚡ ZAP! -${CURRENCY_SYMBOL}${ev.amount ?? 0}`,
+            color: '#f97316',
+          });
+        } else if (ev.type === 'haflaHeatUp') {
+          popupsToHandle.push({
+            tileIndex: 0,
+            text: `🔥 HEAT LV.${state.heatLevel}!`,
+            color: '#f97316',
+          });
+        } else if (ev.type === 'diceRerolled') {
+          popupsToHandle.push({
+            tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
+            text: '⚡ FATED DASH!',
+            color: '#06b6d4',
           });
         }
       }
@@ -551,6 +608,35 @@ export class ShawarmolyScene {
     }
   }
 
+  private updateHeatAtmosphere(dt: number): void {
+    const diff = Math.abs(this.currentHeatFactor - this.targetHeatFactor);
+    if (diff < 0.0005) {
+      return;
+    }
+    this.currentHeatFactor =
+      diff < 0.002
+        ? this.targetHeatFactor
+        : THREE.MathUtils.lerp(
+            this.currentHeatFactor,
+            this.targetHeatFactor,
+            Math.min(1, dt * 3.5),
+          );
+
+    if (this.scene.background instanceof THREE.Color) {
+      this.scene.background.copy(this.baseSkyColor).lerp(this.heatSkyColor, this.currentHeatFactor);
+    }
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.copy(this.baseSkyColor).lerp(this.heatSkyColor, this.currentHeatFactor);
+      this.scene.fog.density = THREE.MathUtils.lerp(0.011, 0.0135, this.currentHeatFactor);
+    }
+    this.sunLight.color.copy(this.baseSunColor).lerp(this.heatSunColor, this.currentHeatFactor);
+    this.sunLight.intensity = THREE.MathUtils.lerp(2.05, 2.25, this.currentHeatFactor);
+    this.ambientLight.intensity = THREE.MathUtils.lerp(0.42, 0.5, this.currentHeatFactor);
+    this.hemiLight.groundColor
+      .copy(this.baseHemiGroundColor)
+      .lerp(this.heatHemiGroundColor, this.currentHeatFactor);
+  }
+
   private animate = (): void => {
     if (this.disposed) return;
     this.rafId = requestAnimationFrame(this.animate);
@@ -584,6 +670,7 @@ export class ShawarmolyScene {
     }
 
     this.updatePopups(dt);
+    this.updateHeatAtmosphere(dt);
     this.updateCameraTransform(Math.min(1, dt * 7.5));
 
     this.renderer.render(this.scene, this.camera);

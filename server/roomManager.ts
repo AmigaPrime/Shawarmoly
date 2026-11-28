@@ -19,6 +19,7 @@ import {
   buildUpgrade,
   buyProperty,
   cancelTrade,
+  chooseBoon,
   chooseBotAction,
   createInitialGameState,
   createPlayer,
@@ -31,6 +32,8 @@ import {
   payBail,
   placeBid,
   proposeTrade,
+  rerollBoons,
+  rerollDice,
   resolveExpiredAuction,
   respondTrade,
   rollDice,
@@ -429,6 +432,9 @@ export class RoomManager {
         if (typeof msg.settings.doubleGoBonus === 'boolean') {
           room.state.settings.doubleGoBonus = msg.settings.doubleGoBonus;
         }
+        if (typeof msg.settings.roguelikeMode === 'boolean') {
+          room.state.settings.roguelikeMode = msg.settings.roguelikeMode;
+        }
         this.broadcastState(room);
         return;
       }
@@ -556,6 +562,12 @@ export class RoomManager {
         return cancelTrade(state, playerId, msg.tradeId);
       case 'declareBankruptcy':
         return declareBankruptcy(state, playerId);
+      case 'chooseBoon':
+        return chooseBoon(state, playerId, msg.boonId);
+      case 'rerollBoons':
+        return rerollBoons(state, playerId);
+      case 'rerollDice':
+        return rerollDice(state, playerId);
       default:
         return null;
     }
@@ -622,6 +634,17 @@ export class RoomManager {
       if (debtor) {
         const action = chooseBotAction(state, debtor.id);
         if (action) return { botId: debtor.id, action };
+      }
+      return null;
+    }
+
+    if (state.phase === 'choosingBoon' && state.pendingBoon) {
+      const chooser = state.players.find(
+        (p) => p.id === state.pendingBoon!.playerId && p.isBot && !p.bankrupt,
+      );
+      if (chooser) {
+        const action = chooseBotAction(state, chooser.id);
+        if (action) return { botId: chooser.id, action };
       }
       return null;
     }

@@ -1893,3 +1893,478 @@ body {
     padding: 10px;
   }
 }
+
+/* ==========================================================================
+   Hades-Style Roguelike UI: Boons, Hafla Heat, Fated Dash & Inspector
+   ========================================================================== */
+
+.hud-heat-pill {
+  background: linear-gradient(135deg, #3b1f12 0%, #7c2d12 58%, #b45309 100%);
+  color: #fff8eb;
+  border: var(--border-chunky);
+  border-radius: 999px;
+  box-shadow: var(--shadow-cartoon);
+  padding: 6px 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-display);
+  font-weight: 800;
+  font-size: 0.86rem;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: transform 0.1s ease, filter 0.12s ease;
+}
+
+.hud-heat-pill:hover {
+  transform: translateY(-1px);
+  filter: brightness(1.08);
+}
+
+.hud-heat-pill:active {
+  transform: translateY(2px);
+  box-shadow: 0 1px 0 var(--espresso);
+}
+
+.hud-heat-level {
+  color: #fde047;
+  font-weight: 900;
+}
+
+.hud-mutator-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 248, 235, 0.55);
+  background: rgba(255, 255, 255, 0.14);
+  font-size: 0.78rem;
+  color: #fef3c7;
+}
+
+.player-boon-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+
+.boon-mini-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1.5px solid var(--espresso);
+  font-size: 0.72rem;
+  line-height: 1;
+  box-shadow: 0 1px 0 rgba(59, 31, 18, 0.5);
+}
+
+.boon-chip-more {
+  font-size: 0.68rem;
+  font-weight: 900;
+  color: var(--espresso);
+  background: var(--turmeric);
+  border: 1.5px solid var(--espresso);
+  border-radius: 999px;
+  padding: 0 5px;
+  line-height: 1.3;
+}
+
+.badge-dash {
+  background: linear-gradient(180deg, #cffafe 0%, #67e8f9 100%);
+  color: #083344;
+}
+
+.btn-fated-dash {
+  background: linear-gradient(135deg, #22d3ee 0%, #06b6d4 45%, #facc15 100%);
+  color: #1e100a;
+  font-weight: 900;
+  box-shadow: 0 4px 0 var(--espresso), 0 0 14px rgba(34, 211, 238, 0.45);
+}
+
+.btn-boons {
+  background: linear-gradient(180deg, #431c0d 0%, #2a1108 100%);
+  color: #fde047;
+  border-color: var(--espresso);
+}
+
+.toggle-line-roguelike {
+  background: linear-gradient(90deg, #fffbeb 0%, #fef3c7 100%);
+  border-color: #b45309;
+}
+
+/* Hades Boon Selection Modal */
+.modal-card-boons {
+  max-width: 960px;
+  padding: 22px 24px 20px;
+  background: radial-gradient(circle at 50% 0%, rgba(250, 204, 21, 0.2) 0%, transparent 55%),
+    linear-gradient(180deg, #2b140b 0%, #170a05 100%);
+  color: #fff8eb;
+  border: 4px solid #facc15;
+  box-shadow: 0 10px 0 #140804, 0 0 48px rgba(250, 204, 21, 0.32), 0 24px 55px rgba(0, 0, 0, 0.65);
+}
+
+.boon-modal-header {
+  text-align: center;
+  margin-bottom: 18px;
+}
+
+.boon-modal-kicker {
+  display: inline-block;
+  padding: 4px 14px;
+  border-radius: 999px;
+  border: 2px solid #facc15;
+  background: rgba(250, 204, 21, 0.14);
+  color: #fde047;
+  font-family: var(--font-display);
+  font-weight: 900;
+  font-size: 0.82rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  margin-bottom: 8px;
+}
+
+.boon-modal-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(1.45rem, 3vw, 2.05rem);
+  font-weight: 900;
+  letter-spacing: 0.03em;
+  color: #fff8eb;
+  text-shadow: 0 3px 0 #000;
+}
+
+.boon-modal-meta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.boon-reason-pill {
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1.5px solid rgba(255, 248, 235, 0.28);
+  font-weight: 800;
+  font-size: 0.84rem;
+  color: #fef3c7;
+}
+
+.boon-heat-badge {
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #dc2626 0%, #f97316 100%);
+  border: 2px solid #fde047;
+  font-family: var(--font-display);
+  font-weight: 900;
+  font-size: 0.84rem;
+  color: #fff;
+}
+
+.boon-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 14px;
+  align-items: stretch;
+}
+
+.boon-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  text-align: left;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 20px;
+  border: 3px solid var(--rarity-color, #94a3b8);
+  background: linear-gradient(180deg, #2d170e 0%, #1d0e08 100%);
+  color: #fff8eb;
+  font-family: var(--font-body);
+  cursor: pointer;
+  box-shadow: 0 6px 0 #0d0502, 0 0 18px rgba(0, 0, 0, 0.45);
+  transition: transform 0.16s cubic-bezier(0.22, 1.28, 0.36, 1), box-shadow 0.16s ease, filter 0.16s
+    ease;
+}
+
+.boon-card:hover {
+  transform: translateY(-6px) scale(1.015);
+  filter: brightness(1.06);
+}
+
+.boon-card:active {
+  transform: translateY(-1px) scale(0.99);
+}
+
+.boon-card.rarity-common {
+  --rarity-color: #cbd5e1;
+  box-shadow: 0 6px 0 #0d0502, 0 0 16px rgba(203, 213, 225, 0.22);
+}
+
+.boon-card.rarity-common:hover {
+  box-shadow: 0 10px 0 #0d0502, 0 0 26px rgba(203, 213, 225, 0.4);
+}
+
+.boon-card.rarity-rare {
+  --rarity-color: #38bdf8;
+  box-shadow: 0 6px 0 #0d0502, 0 0 20px rgba(56, 189, 248, 0.34);
+}
+
+.boon-card.rarity-rare:hover {
+  box-shadow: 0 10px 0 #0d0502, 0 0 32px rgba(56, 189, 248, 0.55);
+}
+
+.boon-card.rarity-epic {
+  --rarity-color: #c084fc;
+  box-shadow: 0 6px 0 #0d0502, 0 0 24px rgba(192, 132, 252, 0.42);
+}
+
+.boon-card.rarity-epic:hover {
+  box-shadow: 0 10px 0 #0d0502, 0 0 38px rgba(192, 132, 252, 0.68);
+}
+
+.boon-card.rarity-heroic {
+  --rarity-color: #facc15;
+  box-shadow: 0 6px 0 #0d0502, 0 0 28px rgba(250, 204, 21, 0.56);
+  animation: heroicGlowPulse 2.2s ease-in-out infinite;
+}
+
+.boon-card.rarity-heroic:hover {
+  box-shadow: 0 10px 0 #0d0502, 0 0 42px rgba(250, 204, 21, 0.85);
+}
+
+@keyframes heroicGlowPulse {
+  0%,
+  100% {
+    box-shadow: 0 6px 0 #0d0502, 0 0 24px rgba(250, 204, 21, 0.46);
+  }
+  50% {
+    box-shadow: 0 6px 0 #0d0502, 0 0 36px rgba(250, 204, 21, 0.82);
+  }
+}
+
+.boon-card-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 13px 14px;
+  background: linear-gradient(135deg, var(--god-color, #f97316) 0%, rgba(23, 10, 5, 0.88) 125%);
+  border-bottom: 2.5px solid rgba(255, 248, 235, 0.25);
+}
+
+.boon-god-emoji {
+  width: 48px;
+  height: 48px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 2.5px solid #140804;
+  background: rgba(255, 248, 235, 0.92);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.75rem;
+  box-shadow: 0 3px 0 rgba(0, 0, 0, 0.4);
+}
+
+.boon-god-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.boon-god-name {
+  font-family: var(--font-display);
+  font-weight: 900;
+  font-size: 0.98rem;
+  line-height: 1.15;
+  color: #fff;
+  text-shadow: 0 1.5px 0 rgba(0, 0, 0, 0.65);
+}
+
+.boon-god-title {
+  font-size: 0.74rem;
+  font-weight: 800;
+  color: rgba(255, 248, 235, 0.9);
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.55);
+}
+
+.boon-rarity-pill {
+  flex-shrink: 0;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 2px solid currentColor;
+  font-family: var(--font-display);
+  font-weight: 900;
+  font-size: 0.7rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  box-shadow: 0 2px 0 rgba(0, 0, 0, 0.35);
+}
+
+.boon-card-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+}
+
+.boon-card-name-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.boon-card-name {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.2rem;
+  font-weight: 900;
+  color: #fde047;
+  line-height: 1.15;
+}
+
+.boon-upgrade-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(34, 197, 94, 0.2);
+  border: 1.5px solid #4ade80;
+  color: #86efac;
+  font-size: 0.7rem;
+  font-weight: 900;
+  text-transform: uppercase;
+}
+
+.boon-card-desc {
+  margin: 0;
+  font-size: 0.94rem;
+  font-weight: 800;
+  line-height: 1.42;
+  color: #fff8eb;
+}
+
+.boon-card-quote {
+  margin: auto 0 0;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(255, 248, 235, 0.2);
+  font-size: 0.79rem;
+  font-style: italic;
+  font-weight: 700;
+  color: #fcd34d;
+  opacity: 0.9;
+}
+
+.boon-card-footer {
+  padding: 0 14px 14px;
+}
+
+.boon-claim-cta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 13px;
+  border: 2.5px solid #140804;
+  background: linear-gradient(180deg, #fde047 0%, #f59e0b 100%);
+  color: #2b140b;
+  font-family: var(--font-display);
+  font-weight: 900;
+  font-size: 0.92rem;
+  letter-spacing: 0.04em;
+  box-shadow: 0 3px 0 #0d0502;
+}
+
+.boon-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1.5px solid rgba(255, 248, 235, 0.16);
+}
+
+.boon-footer-hint {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #fde68a;
+  opacity: 0.9;
+}
+
+/* Active Boons Build Inspector Modal */
+.boons-inspector-card {
+  max-width: 820px;
+  background: linear-gradient(180deg, #fffaf0 0%, #fef3d8 100%);
+}
+
+.boons-mutator-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 11px 14px;
+  margin: 10px 0 12px;
+  border-radius: 16px;
+  border: var(--border-chunky);
+  background: linear-gradient(135deg, #2b140b 0%, #5c2410 100%);
+  color: #fff8eb;
+  box-shadow: 0 3px 0 var(--espresso);
+}
+
+.boons-player-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.boons-synergy-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.boons-list-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 10px;
+}
+
+.boon-owned-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 11px 12px;
+  background: #fff;
+  border: 3px solid var(--espresso);
+  border-left: 7px solid var(--god-color, var(--saffron));
+  border-radius: 15px;
+  box-shadow: 0 3px 0 var(--espresso);
+}
+
+.boon-owned-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+@media (max-width: 820px) {
+  .boon-cards-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .modal-card-boons {
+    padding: 16px 14px;
+  }
+}

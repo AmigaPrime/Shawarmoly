@@ -1,13 +1,23 @@
 import { getGroupTiles, getTile, isOwnableTile } from '../../shared/boardData';
+import { BOON_GODS, RARITY_META } from '../../shared/boons';
 import {
   AUCTION_DURATION_MS,
   COLOR_GROUP_HEX,
   COLOR_GROUP_NAMES,
   CURRENCY_SYMBOL,
+  HEAT_RENT_STEP,
   JAIL_BAIL,
   PIECE_CATALOG,
 } from '../../shared/constants';
-import type { BoardTile, ColorGroup, GameState, PlayerState, TradeOffer } from '../../shared/types';
+import type {
+  BoardTile,
+  BoonGodId,
+  BoonInstance,
+  ColorGroup,
+  GameState,
+  PlayerState,
+  TradeOffer,
+} from '../../shared/types';
 
 export interface ModalCallbacks {
   onBuyProperty(): void;
@@ -21,6 +31,8 @@ export interface ModalCallbacks {
   onProposeTrade(offer: Omit<TradeOffer, 'id' | 'fromPlayerId' | 'createdAt'>): void;
   onRespondTrade(tradeId: string, accept: boolean): void;
   onCancelTrade(tradeId: string): void;
+  onChooseBoon(boonId: string): void;
+  onRerollBoons(): void;
   onBackToLobby(): void;
   onCloseTile(): void;
 }
@@ -30,6 +42,7 @@ type ActiveModal =
   | { kind: 'tile'; tileIndex: number }
   | { kind: 'portfolio' }
   | { kind: 'trade' }
+  | { kind: 'boons'; targetPlayerId: string }
   | { kind: 'help' };
 
 interface TradeDraft {
@@ -167,6 +180,16 @@ export class ModalManager {
     this.render();
   }
 
+  openBoonsInspector(targetPlayerId?: string): void {
+    if (!this.state || !this.playerId) return;
+    const chosenId =
+      targetPlayerId && this.state.players.some((p) => p.id === targetPlayerId)
+        ? targetPlayerId
+        : this.playerId;
+    this.manualModal = { kind: 'boons', targetPlayerId: chosenId };
+    this.render();
+  }
+
   closeAll(): void {
     this.stopAuctionTicker();
     this.lastAuctionRenderKey = null;
@@ -213,6 +236,17 @@ export class ModalManager {
       }
       this.stopAuctionTicker();
       this.lastAuctionRenderKey = null;
+
+      // Priority 2.5: Hades-style Shawarma God Boon Selection (only for the choosing player)
+      if (
+        state.phase === 'choosingBoon' &&
+        state.pendingBoon &&
+        state.pendingBoon.playerId === playerId
+      ) {
+        this.root.classList.remove('is-hidden');
+        this.renderBoonSelectionModal(state, playerId);
+        return;
+      }
 
       // Priority 3: Incoming / Active Trade involving player
       if (
@@ -266,6 +300,11 @@ export class ModalManager {
           }
         }
       }
+      return;
+    }
+    if (this.manualModal.kind === 'boons') {
+      this.root.classList.remove('is-hidden');
+      this.renderBoonsInspectorModal(state, playerId, this.manualModal.targetPlayerId);
       return;
     }
     if (this.manualModal.kind === 'help') {
@@ -881,6 +920,253 @@ export class ModalManager {
   }
 
   // =========================================================================
+  // 2.5 Hades-Style Shawarma God Boon Selection & Active Builds Inspector
+  // =========================================================================
+
+  private renderBoonSelectionModal(state: GameState, playerId: string): void {
+    const pending = state.pendingBoon;
+    if (!pending) return;
+
+    const me = state.players.find((p) => p.id === playerId) ?? null;
+    const ownedByEffect = new Map<string, BoonInstance>();
+    for (const b of me?.boons ?? []) {
+      ownedByEffect.set(b.effectId, b);
+    }
+
+    const heatRentBonusPct = Math.max(0, Math.round((state.heatLevel - 1) * HEAT_RENT_STEP * 100));
+    const cardsHtml = pending.choices
+      .map((boon) => {
+        const god = BOON_GODS[boon.godId];
+        const rarityMeta = RARITY_META[boon.rarity];
+        const existing = ownedByEffect.get(boon.effectId);
+        const upgradeBadge = existing
+          ? `<span class="boon-upgrade-tag">⬆️ Upgrade (${RARITY_META[existing.rarity].label})</span>`
+          : '';
+
+        return `
+          <button
+            type="button"
+            class="boon-card rarity-${boon.rarity}"
+            data-boon-id="${escapeHtml(boon.id)}"
+            style="--god-color: ${god.color};"
+          >
+            <div>
+              <div class="boon-card-banner">
+                <div class="boon-god-emoji">${god.emoji}</div>
+                <div class="boon-god-meta">
+                  <div class="boon-god-name">${escapeHtml(god.name)}</div>
+                  <div class="boon-god-title">${escapeHtml(god.title)}</div>
+                </div>
+                <span
+                  class="boon-rarity-pill"
+                  style="color: ${rarityMeta.color}; background: ${rarityMeta.bg};"
+                >
+                  ${escapeHtml(rarityMeta.label)}
+                </span>
+              </div>
+
+              <div class="boon-card-body">
+                <div class="boon-card-name-row">
+                  <h3 class="boon-card-name">${escapeHtml(boon.name)}</h3>
+                  ${upgradeBadge}
+                </div>
+                <p class="boon-card-desc">${escapeHtml(boon.description)}</p>
+                <p class="boon-card-quote">“${escapeHtml(god.quote)}”</p>
+              </div>
+            </div>
+
+            <div class="boon-card-footer">
+              <span class="boon-claim-cta">⚡ CLAIM BLESSING</span>
+            </div>
+          </button>
+        `;
+      })
+      .join('');
+
+    this.root.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-card modal-card-boons">
+          <div class="boon-modal-header">
+            <div class="boon-modal-kicker">⚡ OLYMPUS OF THE SHUK • CHOOSE 1 OF 3 BOONS</div>
+            <h2 class="boon-modal-title">CHOOSE YOUR SHAWARMA BLESSING</h2>
+            <div class="boon-modal-meta">
+              <span class="boon-reason-pill">✨ ${escapeHtml(pending.reason)}</span>
+              <span
+                class="boon-heat-badge"
+                title="+${heatRentBonusPct}% global rent from Hafla Heat"
+              >
+                🔥 Heat Lv.${state.heatLevel} (+${heatRentBonusPct}% Rent)
+              </span>
+              ${
+                state.activeMutator
+                  ? `<span class="boon-reason-pill" style="border-color: ${state.activeMutator.color};">
+                      ${state.activeMutator.emoji} ${escapeHtml(state.activeMutator.name)}
+                    </span>`
+                  : ''
+              }
+            </div>
+          </div>
+
+          <div class="boon-cards-grid">${cardsHtml}</div>
+
+          <div class="boon-modal-footer">
+            <span class="boon-footer-hint">
+              Click any blessing card to forge your build!
+            </span>
+            <button
+              type="button"
+              class="btn btn-teal"
+              id="btn-reroll-boons"
+              ${pending.rerollsLeft > 0 ? '' : 'disabled'}
+            >
+              🎲 Reroll Boons (${pending.rerollsLeft} left)
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    for (const cardBtn of this.root.querySelectorAll<HTMLButtonElement>('[data-boon-id]')) {
+      cardBtn.addEventListener('click', () => {
+        const boonId = cardBtn.dataset.boonId;
+        if (boonId) this.callbacks.onChooseBoon(boonId);
+      });
+    }
+
+    this.root.querySelector('#btn-reroll-boons')?.addEventListener('click', () => {
+      this.callbacks.onRerollBoons();
+    });
+  }
+
+  private renderBoonsInspectorModal(
+    state: GameState,
+    playerId: string,
+    requestedTargetId: string,
+  ): void {
+    const target =
+      state.players.find((p) => p.id === requestedTargetId) ??
+      state.players.find((p) => p.id === playerId) ??
+      state.players[0];
+    if (!target) return;
+
+    const heatRentBonusPct = Math.max(0, Math.round((state.heatLevel - 1) * HEAT_RENT_STEP * 100));
+    const playerTabsHtml = state.players
+      .map((p) => {
+        const piece = PIECE_CATALOG.find((x) => x.id === p.piece) ?? PIECE_CATALOG[0];
+        return `
+          <button
+            type="button"
+            class="pill-choice ${p.id === target.id ? 'is-active' : ''}"
+            data-boon-tab="${escapeHtml(p.id)}"
+          >
+            ${piece.emoji} ${escapeHtml(p.name)} (${p.boons.length})
+          </button>
+        `;
+      })
+      .join('');
+
+    const godCounts = new Map<BoonGodId, number>();
+    for (const b of target.boons) {
+      godCounts.set(b.godId, (godCounts.get(b.godId) ?? 0) + 1);
+    }
+
+    const synergiesHtml =
+      godCounts.size > 0
+        ? Array.from(godCounts.entries())
+            .map(([godId, count]) => {
+              const god = BOON_GODS[godId];
+              return `<span class="badge" style="background: ${god.color}; color: ${isLightColor(god.color) ? '#3b1f12' : '#fff'};">
+                ${god.emoji} ${escapeHtml(god.name)} ×${count}
+              </span>`;
+            })
+            .join('')
+        : '';
+
+    const boonsListHtml =
+      target.boons.length === 0
+        ? `<div style="text-align:center;padding:24px;font-weight:800;color:var(--espresso-soft);">
+            ${escapeHtml(target.name)} hasn't claimed any Shawarma God Boons yet!
+          </div>`
+        : `<div class="boons-list-grid">
+            ${target.boons
+              .map((boon) => {
+                const god = BOON_GODS[boon.godId];
+                const rarityMeta = RARITY_META[boon.rarity];
+                return `
+                  <div class="boon-owned-card" style="--god-color: ${god.color};">
+                    <div class="boon-owned-head">
+                      <span style="font-weight:900;font-size:0.82rem;color:var(--espresso-soft);">
+                        ${god.emoji} ${escapeHtml(god.name)}
+                      </span>
+                      <span
+                        class="badge"
+                        style="color: ${rarityMeta.color}; background: ${rarityMeta.bg}; border-color: ${rarityMeta.color};"
+                      >
+                        ${escapeHtml(rarityMeta.label)}
+                      </span>
+                    </div>
+                    <div style="font-family:var(--font-display);font-weight:900;font-size:1.05rem;">
+                      ${escapeHtml(boon.name)}
+                    </div>
+                    <div style="font-size:0.84rem;font-weight:700;line-height:1.38;color:var(--espresso-soft);">
+                      ${escapeHtml(boon.description)}
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>`;
+
+    const mutatorBannerHtml = state.settings.roguelikeMode
+      ? `<div class="boons-mutator-banner">
+          <div>
+            <div style="font-family:var(--font-display);font-weight:900;font-size:1rem;color:#fde047;">
+              🔥 Hafla Heat Lv.${state.heatLevel} (+${heatRentBonusPct}% Global Rent)
+            </div>
+            ${
+              state.activeMutator
+                ? `<div style="font-size:0.86rem;font-weight:700;margin-top:2px;">
+                    ${state.activeMutator.emoji} <strong>${escapeHtml(state.activeMutator.name)}:</strong>
+                    ${escapeHtml(state.activeMutator.description)}
+                  </div>`
+                : `<div style="font-size:0.84rem;opacity:0.85;">No active Hafla Mutator yet.</div>`
+            }
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <span class="badge badge-dash">⚡ Dashes: ${target.rerollTokens}</span>
+            <span class="badge">🏁 Laps: ${target.lapsCompleted}</span>
+          </div>
+        </div>`
+      : '';
+
+    this.root.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal-card modal-card-wide boons-inspector-card">
+          <button type="button" class="modal-close-btn" id="modal-close">✕</button>
+          <h2 style="font-family:var(--font-display);margin:0 0 6px;">
+            ✨ Olympus Builds &amp; Hafla Heat
+          </h2>
+          ${mutatorBannerHtml}
+          <div class="boons-player-tabs">${playerTabsHtml}</div>
+          ${synergiesHtml ? `<div class="boons-synergy-row">${synergiesHtml}</div>` : ''}
+          ${boonsListHtml}
+        </div>
+      </div>
+    `;
+
+    this.bindBackdropClose();
+    for (const tabBtn of this.root.querySelectorAll<HTMLButtonElement>('[data-boon-tab]')) {
+      tabBtn.addEventListener('click', () => {
+        const pid = tabBtn.dataset.boonTab;
+        if (pid) {
+          this.manualModal = { kind: 'boons', targetPlayerId: pid };
+          this.render();
+        }
+      });
+    }
+  }
+
+  // =========================================================================
   // 3. Amba Rush / Savta's Secret Card Reveal Modal
   // =========================================================================
 
@@ -1396,6 +1682,7 @@ export class ModalManager {
             <div>🎲 <strong>Doubles &amp; Misrad HaBriut:</strong> Roll doubles for a bonus roll—but 3 doubles in a row sends you straight to Misrad HaBriut (Audit)!</div>
             <div>🤝 <strong>Trading &amp; Mortgaging:</strong> Trade tiles, ${CURRENCY_SYMBOL} cash, and Clean Audit Passes anytime, or mortgage unimproved tiles if cash runs low.</div>
             <div>🍟 <strong>Free Amba &amp; Chips Pot:</strong> When enabled, kitchen taxes fill the Amba Pot; land on Free Amba &amp; Chips to scoop it all!</div>
+            <div>⚡ <strong>Hades Roguelike Mode:</strong> Claim Shawarma God Boons at start &amp; every lap, spend <strong>Fated Dashes</strong> to reroll dice, and adapt to escalating <strong>Hafla Heat</strong> mutators!</div>
             <div style="padding:10px;border-radius:14px;background:var(--toum);border:2px solid var(--espresso);">
               <strong>Controls:</strong><br/>
               • Drag to orbit · Right-drag to pan · Scroll to zoom<br/>

@@ -8,6 +8,7 @@ import {
   canSellUpgrade,
   canUnmortgage,
   cancelTrade,
+  chooseBoon,
   chooseBotAction,
   createInitialGameState,
   createPlayer,
@@ -15,6 +16,7 @@ import {
   declineProperty,
   endTurn,
   getCurrentPlayer,
+  getEffectivePrice,
   getPlayerNetWorth,
   mortgageProperty,
   ownsFullGroup,
@@ -22,6 +24,8 @@ import {
   payBail,
   placeBid,
   proposeTrade,
+  rerollBoons,
+  rerollDice,
   resolveExpiredAuction,
   respondTrade,
   rollDice,
@@ -38,23 +42,31 @@ import {
   getGroupTiles,
   getTile,
 } from '../shared/boardData';
+import { createBoonInstance } from '../shared/boons';
 import {
   AUCTION_DURATION_MS,
   BOARD_SIZE,
+  BOON_REROLLS_PER_OFFER,
   DEFAULT_STARTING_CASH,
   FREE_PARKING_TILE_INDEX,
   GO_TO_JAIL_TILE_INDEX,
   JAIL_BAIL,
   JAIL_TILE_INDEX,
   MAX_PLAYERS,
+  MAX_REROLL_TOKENS,
   MIN_PLAYERS,
   PASS_GO_BONUS,
   PIECE_CATALOG,
+  STARTING_REROLL_TOKENS,
 } from '../shared/constants';
 import type { ColorGroup, GameCard, GameState, PieceId } from '../shared/types';
 
-function setupPlayingGame(playerCount = 2, startingCash = DEFAULT_STARTING_CASH): GameState {
-  const state = createInitialGameState('TEST', 'p1', { startingCash });
+function setupPlayingGame(
+  playerCount = 2,
+  startingCash = DEFAULT_STARTING_CASH,
+  roguelikeMode = false,
+): GameState {
+  const state = createInitialGameState('TEST', 'p1', { startingCash, roguelikeMode });
   for (let i = 0; i < playerCount; i++) {
     const piece = PIECE_CATALOG[i]!.id as PieceId;
     state.players.push(createPlayer(`p${i + 1}`, `Chef ${i + 1}`, piece, false));
@@ -1053,7 +1065,7 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
   });
 
   it('chooseBotAction produces valid decisions across ALL phases and edge cases', () => {
-    const lobby = createInitialGameState('BOTS', 'bot1');
+    const lobby = createInitialGameState('BOTS', 'bot1', { roguelikeMode: false });
     expect(chooseBotAction(lobby, 'bot1')).toBeNull();
 
     lobby.players.push(createPlayer('bot1', 'Chef Eyal', 'chef-hat', true));
@@ -1196,5 +1208,401 @@ describe('Rent, Upgrades, Mortgages, Auctions, Trading, Cards & Bankruptcy', () 
 
     state.properties[39]!.mortgaged = false;
     expect(chooseBotAction(state, bot1)).toEqual({ type: 'endTurn' });
+  });
+});
+
+describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
+  it('initializes roguelike defaults, offers starting boon, validates chooseBoon & rerollBoons, and upgrades duplicate boons', () => {
+    const lobby = createInitialGameState('ROGUE', 'p1');
+    expect(lobby.settings.roguelikeMode).toBe(true);
+    expect(lobby.heatLevel).toBe(1);
+    expect(lobby.activeMutator).toBeNull();
+    expect(lobby.pendingBoon).toBeNull();
+
+    // Error guards before game starts
+    expect(chooseBoon(lobby, 'p1', 'x').error).toBe('Game is not in progress');
+    expect(rerollBoons(lobby, 'p1').error).toBe('Game is not in progress');
+    expect(rerollDice(lobby, 'p1').error).toBe('Game is not in progress');
+
+    lobby.players.push(createPlayer('p1', 'Chef 1', 'chef-hat', false));
+    lobby.players.push(createPlayer('p2', 'Chef 2', 'pita-wrap', true));
+    expect(lobby.players[0]!.boons).toEqual([]);
+    expect(lobby.players[0]!.rerollTokens).toBe(STARTING_REROLL_TOKENS);
+    expect(lobby.players[0]!.lapsCompleted).toBe(0);
+
+    let state = startGame(lobby, 'p1', () => 0).state;
+    const [p1, p2] = getOrderedIds(state) as [string, string];
+    expect(state.phase).toBe('choosingBoon');
+    expect(state.activeMutator).not.toBeNull();
+    expect(state.pendingBoon?.playerId).toBe(p1);
+    expect(state.pendingBoon?.choices.length).toBe(3);
+    expect(state.pendingBoon?.rerollsLeft).toBe(BOON_REROLLS_PER_OFFER);
+    expect(state.pendingBoon?.resumePhase).toBe('preRoll');
+
+    // Validation guards during choosingBoon
+    expect(chooseBoon(state, p2, 'any').error).toBe('Another chef is choosing a boon');
+    expect(chooseBoon(state, p1, 'nonexistent').error).toBe('Invalid boon choice');
+    expect(rerollBoons(state, p2).error).toBe('Another chef is choosing a boon');
+
+    // Reroll boons once, then reject second reroll
+    const rerolled = rerollBoons(state, p1, () => 0.42);
+    expect(rerolled.error).toBeUndefined();
+    expect(rerolled.events.some((e) => e.type === 'toast')).toBe(true);
+    state = rerolled.state;
+    expect(state.pendingBoon?.rerollsLeft).toBe(0);
+    expect(rerollBoons(state, p1).error).toBe('No boon rerolls remaining');
+
+    // Force turboReroll boon with 0 tokens to verify immediate token refill
+    const turboBoon = createBoonInstance('turboReroll', 'common', 'test');
+    state.pendingBoon!.choices[0] = turboBoon;
+    state.players.find((p) => p.id === p1)!.rerollTokens = 0;
+
+    const chosen = chooseBoon(state, p1, turboBoon.id);
+    expect(chosen.error).toBeUndefined();
+    expect(chosen.events.some((e) => e.type === 'boonChosen')).toBe(true);
+    state = chosen.state;
+    expect(state.phase).toBe('preRoll');
+    expect(state.pendingBoon).toBeNull();
+    expect(state.players.find((p) => p.id === p1)!.boons).toHaveLength(1);
+    expect(state.players.find((p) => p.id === p1)!.rerollTokens).toBe(1);
+
+    // Choose upgraded version of same effectId -> replaces existing boon instead of duplicating
+    const upgradedTurbo = createBoonInstance('turboReroll', 'heroic', 'up');
+    state.phase = 'choosingBoon';
+    state.pendingBoon = {
+      playerId: p1,
+      reason: 'Upgrade test',
+      choices: [upgradedTurbo],
+      rerollsLeft: 0,
+      resumePhase: 'preRoll',
+    };
+    state = chooseBoon(state, p1, upgradedTurbo.id).state;
+    const p1Boons = state.players.find((p) => p.id === p1)!.boons;
+    expect(p1Boons).toHaveLength(1);
+    expect(p1Boons[0]!.rarity).toBe('heroic');
+
+    // Guards when not in choosingBoon
+    expect(chooseBoon(state, p1, 'x').error).toBe('No boon selection in progress');
+    expect(rerollBoons(state, p1).error).toBe('No boon selection in progress');
+  });
+
+  it('supports Fated Dash (rerollDice) with turboReroll bonus and all validation guards', () => {
+    let state = setupPlayingGame(2, DEFAULT_STARTING_CASH, true);
+    const [p1, p2] = getOrderedIds(state) as [string, string];
+    state = chooseBoon(state, p1, state.pendingBoon!.choices[0]!.id).state;
+
+    // Guards: wrong turn, wrong phase (preRoll), inJail, 0 tokens
+    expect(rerollDice(state, p2).error).toBe('It is not your turn');
+    expect(rerollDice(state, p1).error).toBe('Cannot use Fated Dash in the current phase');
+
+    state.phase = 'postRoll';
+    state.players.find((p) => p.id === p1)!.inJail = true;
+    expect(rerollDice(state, p1).error).toBe('Cannot use Fated Dash while in Misrad HaBriut');
+    state.players.find((p) => p.id === p1)!.inJail = false;
+
+    state.players.find((p) => p.id === p1)!.rerollTokens = 0;
+    expect(rerollDice(state, p1).error).toBe('No Fated Dash tokens remaining');
+
+    // Give turboReroll + 1 token, roll onto tile 1 (awaitingBuyDecision), then Fated Dash to tile 4
+    const player1 = state.players.find((p) => p.id === p1)!;
+    player1.rerollTokens = 1;
+    player1.boons = [createBoonInstance('turboReroll', 'rare')]; // +55
+    state.phase = 'preRoll';
+    state = rollDice(state, p1, [1, 0]).state; // tile 1 -> awaitingBuyDecision
+    expect(state.phase).toBe('awaitingBuyDecision');
+
+    const cashBeforeDash = state.players.find((p) => p.id === p1)!.cash;
+    const dashed = rerollDice(state, p1, [1, 1]); // moves from 1 to 3
+    expect(dashed.error).toBeUndefined();
+    expect(dashed.events.some((e) => e.type === 'diceRerolled')).toBe(true);
+    expect(dashed.events.some((e) => e.type === 'diceRolled')).toBe(true);
+    expect(dashed.state.players.find((p) => p.id === p1)!.rerollTokens).toBe(0);
+    expect(dashed.state.players.find((p) => p.id === p1)!.cash).toBe(cashBeforeDash + 55);
+    expect(dashed.state.players.find((p) => p.id === p1)!.position).toBe(3);
+
+    // Without turboReroll -> no bonus cash
+    state = dashed.state;
+    state.players.find((p) => p.id === p1)!.boons = [];
+    state.players.find((p) => p.id === p1)!.rerollTokens = 1;
+    state.phase = 'postRoll';
+    const cashNoTurbo = state.players.find((p) => p.id === p1)!.cash;
+    const plainDash = rerollDice(state, p1, [1, 2]);
+    expect(plainDash.state.players.find((p) => p.id === p1)!.cash).toBe(cashNoTurbo);
+  });
+
+  it('handles Hafla Heat escalation, passiveIncome, turboReroll refill, and Starting Blessing on endTurn', () => {
+    let state = setupPlayingGame(2, DEFAULT_STARTING_CASH, true);
+    const [p1, p2] = getOrderedIds(state) as [string, string];
+    state = chooseBoon(state, p1, state.pendingBoon!.choices[0]!.id).state;
+
+    // P1 rolls non-doubles and ends turn -> P2 gets Starting Blessing
+    state = rollDice(state, p1, [1, 2]).state;
+    if (state.phase === 'awaitingBuyDecision') {
+      state.phase = 'postRoll';
+    }
+    state = endTurn(state, p1, () => 0).state;
+    expect(getCurrentPlayer(state)!.id).toBe(p2);
+    expect(state.phase).toBe('choosingBoon');
+    expect(state.pendingBoon?.playerId).toBe(p2);
+    state = chooseBoon(state, p2, state.pendingBoon!.choices[0]!.id).state;
+
+    // Give P1 passiveIncome, 2 properties (1 mortgaged), and turboReroll with 0 tokens
+    const pl1 = state.players.find((p) => p.id === p1)!;
+    pl1.boons = [
+      createBoonInstance('passiveIncome', 'common'), // +15 per non-mortgaged
+      createBoonInstance('turboReroll', 'common'),
+    ];
+    pl1.rerollTokens = 0;
+    state.properties[1]!.ownerId = p1;
+    state.properties[3]!.ownerId = p1;
+    state.properties[3]!.mortgaged = true;
+    const p1CashBefore = pl1.cash;
+
+    // P2 finishes turn -> wraps back to P1 -> Heat Level 2 + passiveIncome (+15) + turboReroll refill
+    state = rollDice(state, p2, [1, 2]).state;
+    state.phase = 'postRoll';
+    const wrapRes = endTurn(state, p2, () => 0);
+    expect(wrapRes.events.some((e) => e.type === 'haflaHeatUp')).toBe(true);
+    state = wrapRes.state;
+    expect(state.heatLevel).toBe(2);
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1CashBefore + 15);
+    expect(state.players.find((p) => p.id === p1)!.rerollTokens).toBe(1);
+    expect(state.phase).toBe('preRoll');
+  });
+
+  it('triggers goBonus, ambaFlood, lap boon offer, passSteal, doublesLightning, haflaNight, and luckySeven', () => {
+    let state = setupPlayingGame(3, DEFAULT_STARTING_CASH, true);
+    const [p1, p2, p3] = getOrderedIds(state) as [string, string, string];
+    state = chooseBoon(state, p1, state.pendingBoon!.choices[0]!.id).state;
+
+    const pl1 = state.players.find((p) => p.id === p1)!;
+    const pl2 = state.players.find((p) => p.id === p2)!;
+    const pl3 = state.players.find((p) => p.id === p3)!;
+
+    // 1. passSteal + goBonus + ambaFlood + Lap Boon Offer on passing GO
+    pl1.boons = [
+      createBoonInstance('goBonus', 'common'), // +80
+      createBoonInstance('passSteal', 'common'), // +25
+    ];
+    pl1.position = 37;
+    pl1.rerollTokens = MAX_REROLL_TOKENS - 1;
+    pl2.position = 39; // strictly passed during 37 + 4 -> 1
+    pl3.position = 1; // landed on, NOT strictly passed
+    state.activeMutator = {
+      id: 'ambaFlood',
+      name: 'Amba Flood',
+      description: '',
+      emoji: '🥭',
+      color: '#f97316',
+    };
+    const p1Start = pl1.cash;
+    const p2Start = pl2.cash;
+    const p3Start = pl3.cash;
+
+    const lapRes = rollDice(state, p1, [1, 3]); // moves 4 steps (37->38,39,0,1)
+    expect(lapRes.events.some((e) => e.type === 'boonOffered')).toBe(true);
+    state = lapRes.state;
+    expect(state.phase).toBe('choosingBoon');
+    expect(state.pendingBoon?.resumePhase).toBe('awaitingBuyDecision');
+    expect(state.players.find((p) => p.id === p1)!.lapsCompleted).toBe(1);
+    expect(state.players.find((p) => p.id === p1)!.rerollTokens).toBe(MAX_REROLL_TOKENS);
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(
+      p1Start + PASS_GO_BONUS + 80 + 100 + 25,
+    );
+    expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2Start - 25);
+    expect(state.players.find((p) => p.id === p3)!.cash).toBe(p3Start);
+    state = chooseBoon(state, p1, state.pendingBoon!.choices[0]!.id).state;
+    expect(state.phase).toBe('awaitingBuyDecision');
+
+    // 2. doublesLightning + haflaNight mutator
+    state.phase = 'preRoll';
+    state.players.find((p) => p.id === p1)!.position = 1;
+    state.players.find((p) => p.id === p1)!.boons = [
+      createBoonInstance('doublesLightning', 'common'), // 40
+    ];
+    state.activeMutator = {
+      id: 'haflaNight',
+      name: 'Hafla Night',
+      description: '',
+      emoji: '🎶',
+      color: '#a855f7',
+    };
+    const p1BeforeZap = state.players.find((p) => p.id === p1)!.cash;
+    const p2BeforeZap = state.players.find((p) => p.id === p2)!.cash;
+    const zapRes = rollDice(state, p1, [2, 2]);
+    expect(zapRes.events.some((e) => e.type === 'lightningZap')).toBe(true);
+    state = zapRes.state;
+    // Zapped both p2 and p3 for 40 each (+80) + 100 haflaNight = +180
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1BeforeZap + 180);
+    expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2BeforeZap - 40);
+
+    // 3. luckySeven grants cash + 1 bonus roll via endTurn
+    state.phase = 'postRoll';
+    state.players.find((p) => p.id === p1)!.doublesCount = 0;
+    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('luckySeven', 'common')]; // +80
+    state.players.find((p) => p.id === p1)!.position = 13; // +7 -> 20 (Free Parking)
+    state.phase = 'preRoll';
+    const cashBefore7 = state.players.find((p) => p.id === p1)!.cash;
+    state = rollDice(state, p1, [3, 4]).state;
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashBefore7 + 80);
+    state = endTurn(state, p1).state;
+    expect(getCurrentPlayer(state)!.id).toBe(p1);
+    expect(state.phase).toBe('preRoll');
+  });
+
+  it('applies Heat, mutators, boons, skhugCrit, and rentShield to rent, prices, taxes, bail, cards, mortgage & auction', () => {
+    let state = setupPlayingGame(2, 5000, true);
+    const [p1, p2] = getOrderedIds(state) as [string, string];
+    state = chooseBoon(state, p1, state.pendingBoon!.choices[0]!.id).state;
+
+    // 1. calculateRent with heatLevel=2 (+10%), rushHour (*1.25), sherutStrike (*2 on hub), rentBoost, upgradedBoost, hubMaster, pitaSurcharge
+    state.heatLevel = 2;
+    state.activeMutator = {
+      id: 'rushHour',
+      name: 'Rush Hour',
+      description: '',
+      emoji: '🚗',
+      color: '#ef4444',
+    };
+    const owner = state.players.find((p) => p.id === p2)!;
+    owner.boons = [
+      createBoonInstance('rentBoost', 'common'), // +20%
+      createBoonInstance('upgradedBoost', 'common'), // +30%
+      createBoonInstance('hubMaster', 'common'), // +50%
+      createBoonInstance('pitaSurcharge', 'common'), // +50
+      createBoonInstance('skhugCrit', 'common'), // 20% crit
+    ];
+    state.properties[1]!.ownerId = p2;
+    state.properties[3]!.ownerId = p2;
+    state.properties[1]!.level = 1; // base rent 10
+    // 10 * 1.1 * 1.25 * 1.2 * 1.3 + 50 = 21.45 + 50 = 71.45 -> 71
+    expect(calculateRent(state, 1, 5)).toBe(71);
+
+    state.activeMutator = {
+      id: 'sherutStrike',
+      name: 'Sherut Strike',
+      description: '',
+      emoji: '🚐',
+      color: '#eab308',
+    };
+    state.properties[5]!.ownerId = p2; // hub base 25
+    // 25 * 1.1 * 2 * 1.2 * 1.5 + 50 = 99 + 50 = 149
+    expect(calculateRent(state, 5, 5)).toBe(149);
+
+    // 2. skhugCrit + rentShield during rollDice landing
+    const payer = state.players.find((p) => p.id === p1)!;
+    payer.boons = [createBoonInstance('rentShield', 'heroic')]; // -50%
+    payer.position = 2;
+    const p1CashBeforeRent = payer.cash;
+    const critRes = rollDice(state, p1, [1, 2], undefined, () => 0); // lands on tile 5 (149 -> *2 = 298 -> *0.5 = 149)
+    expect(critRes.events.some((e) => e.type === 'critRent')).toBe(true);
+    state = critRes.state;
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1CashBeforeRent - 149);
+
+    // 3. getEffectivePrice: buildDiscount + shukSale
+    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('buildDiscount', 'common')]; // 15%
+    state.activeMutator = {
+      id: 'shukSale',
+      name: 'Shuk Sale',
+      description: '',
+      emoji: '🛒',
+      color: '#14b8a6',
+    };
+    expect(getEffectivePrice(state, state.players.find((p) => p.id === p1)!, 0, true)).toBe(0);
+    expect(getEffectivePrice(state, state.players.find((p) => p.id === p1)!, 100, true)).toBe(65); // 35% off
+    expect(getEffectivePrice(state, state.players.find((p) => p.id === p1)!, 100, false)).toBe(85); // 15% off
+
+    // 4. tax with auditBlitz + auditImmunity + taxSiphon
+    state.activeMutator = {
+      id: 'auditBlitz',
+      name: 'Audit Blitz',
+      description: '',
+      emoji: '📋',
+      color: '#64748b',
+    };
+    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('auditImmunity', 'common')]; // 40% off
+    state.players.find((p) => p.id === p2)!.boons = [createBoonInstance('taxSiphon', 'common')]; // +60
+    state.players.find((p) => p.id === p1)!.position = 1;
+    state.phase = 'preRoll';
+    const p1PreTax = state.players.find((p) => p.id === p1)!.cash;
+    const p2PreTax = state.players.find((p) => p.id === p2)!.cash;
+    // Tile 4 tax = 200 -> auditBlitz *2 = 400 -> auditImmunity -40% = 240
+    state = rollDice(state, p1, [1, 2]).state;
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(p1PreTax - 240);
+    expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2PreTax + 60);
+
+    // 5. Free jail bail with auditImmunity (payBail + 3rd jail roll)
+    state.players.find((p) => p.id === p1)!.inJail = true;
+    state.phase = 'preRoll';
+    const cashPreBail = state.players.find((p) => p.id === p1)!.cash;
+    state = payBail(state, p1).state;
+    expect(state.players.find((p) => p.id === p1)!.inJail).toBe(false);
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashPreBail);
+
+    state.players.find((p) => p.id === p1)!.inJail = true;
+    state.players.find((p) => p.id === p1)!.jailTurns = 2;
+    state.players.find((p) => p.id === p1)!.position = JAIL_TILE_INDEX;
+    const cashPre3rd = state.players.find((p) => p.id === p1)!.cash;
+    state = rollDice(state, p1, [1, 2]).state;
+    expect(state.players.find((p) => p.id === p1)!.inJail).toBe(false);
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashPre3rd);
+
+    // 6. cardBonus
+    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('cardBonus', 'common')]; // +75
+    state.players.find((p) => p.id === p1)!.position = 4;
+    state.phase = 'preRoll';
+    const cashPreCard = state.players.find((p) => p.id === p1)!.cash;
+    state = rollDice(state, p1, [1, 2], {
+      id: 'cb',
+      deck: 'chance',
+      title: 'Bonus',
+      description: 'Test',
+      effect: { kind: 'money', amount: 25 },
+    }).state;
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashPreCard + 75 + 25);
+
+    // 7. shukBargain mortgage (+50%) & unmortgage (0% interest)
+    state.properties[6]!.ownerId = p1;
+    state.players.find((p) => p.id === p1)!.boons = [createBoonInstance('shukBargain', 'rare')]; // +50%
+    const mv6 = getTile(6).mortgageValue!; // 50
+    const cashPreMort = state.players.find((p) => p.id === p1)!.cash;
+    state = mortgageProperty(state, p1, 6).state;
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(cashPreMort + Math.round(mv6 * 1.5));
+    state = unmortgageProperty(state, p1, 6).state;
+    expect(state.players.find((p) => p.id === p1)!.cash).toBe(
+      cashPreMort + Math.round(mv6 * 1.5) - mv6,
+    );
+
+    // 8. auctionRebate
+    state.players.find((p) => p.id === p2)!.boons = [createBoonInstance('auctionRebate', 'common')]; // +100
+    state.players.find((p) => p.id === p1)!.position = 5;
+    state.phase = 'preRoll';
+    state = rollDice(state, p1, [1, 2]).state; // tile 8 unowned
+    state = declineProperty(state, p1, 1000).state;
+    const p2PreAuc = state.players.find((p) => p.id === p2)!.cash;
+    state = placeBid(state, p2, 50, 1050).state;
+    state = passAuction(state, p1, 1100).state;
+    expect(state.players.find((p) => p.id === p2)!.cash).toBe(p2PreAuc - 50 + 100);
+  });
+
+  it('chooses highest-rarity boon in chooseBotAction and returns null on empty choices', () => {
+    const lobby = createInitialGameState('BOTROGUE', 'b1');
+    lobby.players.push(createPlayer('b1', 'Bot 1', 'chef-hat', true));
+    lobby.players.push(createPlayer('b2', 'Bot 2', 'pita-wrap', true));
+    const state = startGame(lobby, 'b1').state;
+    const activeBot = getCurrentPlayer(state)!.id;
+
+    state.pendingBoon!.choices = [
+      createBoonInstance('rentBoost', 'common', '1'),
+      createBoonInstance('skhugCrit', 'heroic', '2'),
+      createBoonInstance('goBonus', 'rare', '3'),
+    ];
+    expect(chooseBotAction(state, activeBot)).toEqual({
+      type: 'chooseBoon',
+      boonId: 'skhugCrit:heroic:2',
+    });
+
+    state.pendingBoon!.choices = [];
+    expect(chooseBotAction(state, activeBot)).toBeNull();
   });
 });

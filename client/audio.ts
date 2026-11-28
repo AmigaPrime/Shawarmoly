@@ -277,4 +277,124 @@ export class SoundEngine {
   playClick(): void {
     this.playTone({ freqStart: 620, freqEnd: 280, type: 'triangle', duration: 0.038, gain: 0.09 });
   }
+
+  /** Mystical ascending Hijaz-scale harp/oud arpeggio for Boon offers */
+  playBoonOffer(): void {
+    // D Hijaz scale: D4 -> Eb4 -> F#4 -> G4 -> A4 -> D5
+    const notes = [293.66, 311.13, 369.99, 392.0, 440.0, 587.33];
+    for (const [idx, freq] of notes.entries()) {
+      const delay = idx * 0.065;
+      const isTop = idx === notes.length - 1;
+      this.playTone({
+        freqStart: freq,
+        type: 'triangle',
+        duration: isTop ? 0.55 : 0.28,
+        delay,
+        gain: isTop ? 0.15 : 0.11,
+      });
+      this.playTone({
+        freqStart: freq * 2,
+        type: 'sine',
+        duration: isTop ? 0.48 : 0.18,
+        delay: delay + 0.01,
+        gain: 0.045,
+      });
+    }
+  }
+
+  /** Triumphant heroic golden chord chime when claiming a Boon */
+  playBoonPick(): void {
+    const chord = [293.66, 440.0, 587.33, 739.99, 880.0, 1174.66];
+    for (const [idx, freq] of chord.entries()) {
+      this.playTone({
+        freqStart: freq,
+        type: idx < 2 ? 'triangle' : 'sine',
+        duration: 0.45,
+        delay: idx * 0.028,
+        gain: idx < 2 ? 0.11 : 0.095,
+      });
+    }
+    this.playNoiseBurst(0.08, 4200, 0.02, 0.045);
+  }
+
+  /** Punchy sizzling bass thump + bright high-pitch crit ding */
+  playCrit(): void {
+    this.playTone({
+      freqStart: 155,
+      freqEnd: 45,
+      type: 'triangle',
+      duration: 0.14,
+      delay: 0,
+      gain: 0.22,
+    });
+    this.playNoiseBurst(0.16, 4600, 0.01, 0.09);
+    this.playTone({
+      freqStart: 1567.98,
+      type: 'sine',
+      duration: 0.24,
+      delay: 0.03,
+      gain: 0.13,
+    });
+    this.playTone({
+      freqStart: 2349.32,
+      type: 'triangle',
+      duration: 0.3,
+      delay: 0.07,
+      gain: 0.11,
+    });
+  }
+
+  /** Snappy crackling descending lightning zap sweep */
+  playLightning(): void {
+    this.playNoiseBurst(0.08, 5200, 0, 0.11);
+    this.playTone({
+      freqStart: 1850,
+      freqEnd: 140,
+      type: 'sawtooth',
+      duration: 0.22,
+      delay: 0,
+      gain: 0.11,
+    });
+    this.playTone({
+      freqStart: 1180,
+      freqEnd: 240,
+      type: 'triangle',
+      duration: 0.15,
+      delay: 0.055,
+      gain: 0.09,
+    });
+    this.playNoiseBurst(0.12, 3400, 0.06, 0.08);
+  }
+
+  /** Energetic ascending darbuka/brass double-hit fanfare for Hafla Heat */
+  playHeatUp(): void {
+    // Double darbuka hit
+    this.playTone({
+      freqStart: 190,
+      freqEnd: 92,
+      type: 'triangle',
+      duration: 0.08,
+      delay: 0,
+      gain: 0.18,
+    });
+    this.playNoiseBurst(0.05, 2600, 0, 0.06);
+    this.playTone({
+      freqStart: 235,
+      freqEnd: 110,
+      type: 'triangle',
+      duration: 0.08,
+      delay: 0.11,
+      gain: 0.18,
+    });
+    this.playNoiseBurst(0.05, 3000, 0.11, 0.07);
+
+    // Ascending brass/chime fanfare
+    const notes = [440.0, 554.37, 659.25, 880.0];
+    for (const [idx, freq] of notes.entries()) {
+      const delay = 0.2 + idx * 0.075;
+      const dur = idx === notes.length - 1 ? 0.42 : 0.16;
+      this.playTone({ freqStart: freq, type: 'triangle', duration: dur, delay, gain: 0.13 });
+      this.playTone({ freqStart: freq * 0.5, type: 'sawtooth', duration: dur, delay, gain: 0.05 });
+    }
+  }
 }

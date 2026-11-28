@@ -12,6 +12,7 @@ import {
   buildUpgrade,
   buyProperty,
   cancelTrade,
+  chooseBoon,
   chooseBotAction,
   createInitialGameState,
   createPlayer,
@@ -24,6 +25,8 @@ import {
   payBail,
   placeBid,
   proposeTrade,
+  rerollBoons,
+  rerollDice,
   resolveExpiredAuction,
   respondTrade,
   rollDice,
@@ -201,6 +204,9 @@ function applyLobbyOrEngineAction(
       if (typeof incoming.doubleGoBonus === 'boolean') {
         state.settings.doubleGoBonus = incoming.doubleGoBonus;
       }
+      if (typeof incoming.roguelikeMode === 'boolean') {
+        state.settings.roguelikeMode = incoming.roguelikeMode;
+      }
       return { state, events: [] };
     }
 
@@ -274,6 +280,12 @@ function applyLobbyOrEngineAction(
       return cancelTrade(state, playerId, msg.tradeId);
     case 'declareBankruptcy':
       return declareBankruptcy(state, playerId);
+    case 'chooseBoon':
+      return chooseBoon(state, playerId, msg.boonId);
+    case 'rerollBoons':
+      return rerollBoons(state, playerId);
+    case 'rerollDice':
+      return rerollDice(state, playerId);
     default:
       return { state, events: [], error: `Unsupported action: ${(msg as { type?: string }).type}` };
   }
@@ -296,6 +308,17 @@ function findPendingBotAction(state: GameState): { botId: string; action: Client
       if (state.auction.passedPlayerIds.includes(p.id)) continue;
       const action = chooseBotAction(state, p.id);
       if (action) return { botId: p.id, action };
+    }
+    return null;
+  }
+
+  if (state.phase === 'choosingBoon' && state.pendingBoon) {
+    const chooser = state.players.find(
+      (p) => p.id === state.pendingBoon!.playerId && p.isBot && !p.bankrupt,
+    );
+    if (chooser) {
+      const action = chooseBotAction(state, chooser.id);
+      if (action) return { botId: chooser.id, action };
     }
     return null;
   }

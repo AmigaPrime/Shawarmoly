@@ -234,10 +234,26 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
     let state: GameState = startedMsg.state;
     expect(state.turnOrder.length).toBe(8);
 
-    // 6. Active player rolls dice, buys or declines property
+    // 6. Active player chooses starting boon (or rerolls), rolls dice, buys or declines property
     const activeId = state.turnOrder[state.currentTurnIndex]!;
     const activeIdx = playerIds.indexOf(activeId);
     const activeClient = clients[activeIdx]!;
+
+    if (state.phase === 'choosingBoon' && state.pendingBoon) {
+      activeClient.send({ type: 'rerollBoons' });
+      const afterReroll = await activeClient.waitFor(
+        (m) => m.type === 'state' && m.state.pendingBoon?.rerollsLeft === 0,
+      );
+      if (afterReroll.type !== 'state') throw new Error('Expected state');
+      activeClient.send({
+        type: 'chooseBoon',
+        boonId: afterReroll.state.pendingBoon!.choices[0]!.id,
+      });
+      const afterBoon = await activeClient.waitFor(
+        (m) => m.type === 'state' && m.state.phase === 'preRoll',
+      );
+      if (afterBoon.type !== 'state') throw new Error('Expected state');
+    }
 
     activeClient.send({ type: 'rollDice' });
     const afterRoll = await activeClient.waitFor(
@@ -252,6 +268,19 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
         (m) => m.type === 'state' && m.state.phase === 'postRoll',
       );
       expect(afterBuy.type).toBe('state');
+      state = (afterBuy as Extract<ServerMessage, { type: 'state' }>).state;
+    }
+
+    // Exercise Fated Dash (rerollDice) over WebSocket
+    if (
+      (state.players.find((p) => p.id === activeId)?.rerollTokens ?? 0) > 0 &&
+      state.phase === 'postRoll'
+    ) {
+      activeClient.send({ type: 'rerollDice' });
+      const afterDash = await activeClient.waitFor(
+        (m) => m.type === 'state' && (m.events?.some((e) => e.type === 'diceRerolled') ?? false),
+      );
+      expect(afterDash.type).toBe('state');
     }
 
     // 7. Reconnect player 2 using reconnectToken
@@ -288,9 +317,13 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
     const started = await host.waitFor((m) => m.type === 'state' && m.state.status === 'playing');
     if (started.type !== 'state') throw new Error('Expected state');
 
-    // If human goes first, roll & finish human turn so bot runs automatically
+    // If human goes first, choose boon, roll & finish human turn so bot runs automatically
     const firstTurnId = started.state.turnOrder[started.state.currentTurnIndex]!;
     if (firstTurnId !== botId) {
+      if (started.state.phase === 'choosingBoon' && started.state.pendingBoon) {
+        host.send({ type: 'chooseBoon', boonId: started.state.pendingBoon.choices[0]!.id });
+        await host.waitFor((m) => m.type === 'state' && m.state.phase === 'preRoll');
+      }
       host.send({ type: 'rollDice' });
       const rolled = await host.waitFor(
         (m) => m.type === 'state' && m.state.lastDice !== null && m.state.phase !== 'preRoll',
@@ -552,7 +585,12 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
     rm.handleMessage(c3.ws, { type: 'updateSettings', settings: { startingCash: 1600 } });
     rm.handleMessage(c1.ws, {
       type: 'updateSettings',
-      settings: { startingCash: 1600, freeParkingPot: false, doubleGoBonus: true },
+      settings: {
+        startingCash: 1600,
+        freeParkingPot: false,
+        doubleGoBonus: true,
+        roguelikeMode: true,
+      },
     });
 
     rm.handleMessage(c3.ws, { type: 'addBot' });
@@ -618,6 +656,9 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
       },
       { type: 'respondTrade', tradeId: 'x', accept: false },
       { type: 'cancelTrade', tradeId: 'x' },
+      { type: 'chooseBoon', boonId: 'x' },
+      { type: 'rerollBoons' },
+      { type: 'rerollDice' },
       { type: 'endTurn' },
     ] as ClientMessage[]) {
       rm.handleMessage(c1.ws, msg);
@@ -816,9 +857,25 @@ describe('Shawarmoly Serverless HTTP API (Vercel Mode)', () => {
     expect(unchangedBody.unchanged).toBe(true);
     expect(unchangedBody.version).toBe(startVersion);
 
-    // 6. Active player rolls dice and buys or declines property
+    // 6. Active player chooses boon (with rerollBoons), rolls dice, buys/declines, and uses Fated Dash
     const activeId = state.turnOrder[state.currentTurnIndex]!;
     const activeCred = creds.find((c) => c.playerId === activeId)!;
+    if (state.phase === 'choosingBoon' && state.pendingBoon) {
+      const rerolled = await postAction({
+        roomCode,
+        ...activeCred,
+        message: { type: 'rerollBoons' },
+      });
+      expect(rerolled.status).toBe(200);
+      const chosen = await postAction({
+        roomCode,
+        ...activeCred,
+        message: { type: 'chooseBoon', boonId: rerolled.data.state!.pendingBoon!.choices[0]!.id },
+      });
+      expect(chosen.status).toBe(200);
+      expect(chosen.data.state!.phase).toBe('preRoll');
+    }
+
     const rolled = await postAction({
       roomCode,
       ...activeCred,
@@ -834,6 +891,18 @@ describe('Shawarmoly Serverless HTTP API (Vercel Mode)', () => {
       });
       expect(bought.status).toBe(200);
       expect(bought.data.state!.phase).toBe('postRoll');
+      state = bought.data.state!;
+    }
+    if (
+      (state.players.find((p) => p.id === activeId)?.rerollTokens ?? 0) > 0 &&
+      state.phase === 'postRoll'
+    ) {
+      const dashed = await postAction({
+        roomCode,
+        ...activeCred,
+        message: { type: 'rerollDice' },
+      });
+      expect(dashed.status).toBe(200);
     }
 
     // 7. Lazy bot ticker via GET /api/state
@@ -864,6 +933,15 @@ describe('Shawarmoly Serverless HTTP API (Vercel Mode)', () => {
     // Advance human turns if human goes first
     let guard = 0;
     while (botState.turnOrder[botState.currentTurnIndex] !== botId && guard++ < 5) {
+      if (botState.phase === 'choosingBoon' && botState.pendingBoon) {
+        const c = await postAction({
+          roomCode: botRoomCode,
+          ...humanCred,
+          message: { type: 'chooseBoon', boonId: botState.pendingBoon.choices[0]!.id },
+        });
+        botState = c.data.state!;
+        botVersion = c.data.version!;
+      }
       if (botState.phase === 'preRoll') {
         const r = await postAction({
           roomCode: botRoomCode,
