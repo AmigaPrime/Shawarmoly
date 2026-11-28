@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BOLD='\033[1m'
+CYAN='\033[0;36m'
+GREEN='\033[0;32m'
+RED='\033[0;31m'
+RESET='\033[0m'
+
+echo -e "${BOLD}${CYAN}[pre-push] Running full SHAWARMOLY verification gate (lint, typecheck, esm, coverage, build)...${RESET}"
+
+if command -v mise >/dev/null 2>&1; then
+  if mise run pre-push; then
+    echo -e "${BOLD}${GREEN}[pre-push] PASSED: Full verification suite succeeded.${RESET}"
+    exit 0
+  else
+    echo -e "${BOLD}${RED}[pre-push] FAILED: Full verification gate failed. Push aborted.${RESET}"
+    exit 1
+  fi
+else
+  echo -e "${CYAN}[pre-push] mise not found; falling back to bun run check...${RESET}"
+  if bun run check; then
+    echo -e "${BOLD}${GREEN}[pre-push] PASSED: Full verification suite succeeded.${RESET}"
+    exit 0
+  else
+    echo -e "${BOLD}${RED}[pre-push] FAILED: Full verification gate failed. Push aborted.${RESET}"
+    exit 1
+  fi
+fi

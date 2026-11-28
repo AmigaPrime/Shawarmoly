@@ -1,0 +1,9 @@
+[test]
+coverage = true
+coverageThreshold = { line = 1.0, function = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = [
+  "server/main.ts",
+  "scripts/**",
+  "client/**",
+]

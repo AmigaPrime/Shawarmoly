@@ -1,0 +1,1402 @@
+import { getGroupTiles, getTile, isOwnableTile } from '../../shared/boardData';
+import {
+  AUCTION_DURATION_MS,
+  COLOR_GROUP_HEX,
+  COLOR_GROUP_NAMES,
+  CURRENCY_SYMBOL,
+  JAIL_BAIL,
+  PIECE_CATALOG,
+} from '../../shared/constants';
+import type { BoardTile, ColorGroup, GameState, PlayerState, TradeOffer } from '../../shared/types';
+
+export interface ModalCallbacks {
+  onBuyProperty(): void;
+  onDeclineProperty(): void;
+  onBuildUpgrade(tileIndex: number): void;
+  onSellUpgrade(tileIndex: number): void;
+  onMortgage(tileIndex: number): void;
+  onUnmortgage(tileIndex: number): void;
+  onPlaceBid(amount: number): void;
+  onPassAuction(): void;
+  onProposeTrade(offer: Omit<TradeOffer, 'id' | 'fromPlayerId' | 'createdAt'>): void;
+  onRespondTrade(tradeId: string, accept: boolean): void;
+  onCancelTrade(tradeId: string): void;
+  onBackToLobby(): void;
+  onCloseTile(): void;
+}
+
+type ActiveModal =
+  | { kind: 'none' }
+  | { kind: 'tile'; tileIndex: number }
+  | { kind: 'portfolio' }
+  | { kind: 'trade' }
+  | { kind: 'help' };
+
+interface TradeDraft {
+  toPlayerId: string;
+  offeredCash: number;
+  requestedCash: number;
+  offeredProperties: Set<number>;
+  requestedProperties: Set<number>;
+  offeredJailCards: number;
+  requestedJailCards: number;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isLightColor(hex: string): boolean {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return false;
+  const r = Number.parseInt(clean.slice(0, 2), 16);
+  const g = Number.parseInt(clean.slice(2, 4), 16);
+  const b = Number.parseInt(clean.slice(4, 6), 16);
+  return 0.299 * r + 0.587 * g + 0.114 * b > 175;
+}
+
+export class ModalManager {
+  private root: HTMLElement;
+  private callbacks: ModalCallbacks;
+
+  private state: GameState | null = null;
+  private playerId: string | null = null;
+  private manualModal: ActiveModal = { kind: 'none' };
+
+  private lastAutoBuyKey: string | null = null;
+  private dismissedCardAt: number | null = null;
+  private auctionTickTimer: number | null = null;
+  private lastAuctionRenderKey: string | null = null;
+
+  private tradeDraft: TradeDraft | null = null;
+
+  constructor(root: HTMLElement, callbacks: ModalCallbacks) {
+    this.root = root;
+    this.callbacks = callbacks;
+  }
+
+  syncState(state: GameState, playerId: string): void {
+    this.state = state;
+    this.playerId = playerId;
+
+    if (state.status === 'lobby') {
+      this.closeAll();
+      return;
+    }
+
+    // Auto-open Deed Card once per turn/tile when awaiting buy decision on our turn
+    const currentTurnPlayerId = state.turnOrder[state.currentTurnIndex];
+    if (
+      state.status === 'playing' &&
+      state.phase === 'awaitingBuyDecision' &&
+      currentTurnPlayerId === playerId &&
+      state.pendingTileIndex !== null
+    ) {
+      const key = `${state.turnNumber}:${state.pendingTileIndex}`;
+      if (this.lastAutoBuyKey !== key) {
+        this.lastAutoBuyKey = key;
+        this.manualModal = { kind: 'tile', tileIndex: state.pendingTileIndex };
+      }
+    } else if (state.phase !== 'awaitingBuyDecision') {
+      this.lastAutoBuyKey = null;
+    }
+
+    // Close tile modal automatically if auction starts on it? Let auction overlay take priority!
+    this.render();
+  }
+
+  openTileInspector(tileIndex: number): void {
+    this.manualModal = { kind: 'tile', tileIndex };
+    this.render();
+  }
+
+  openPortfolio(): void {
+    this.manualModal = { kind: 'portfolio' };
+    this.render();
+  }
+
+  openTradeComposer(targetPlayerId?: string): void {
+    if (!this.state || !this.playerId) return;
+    const candidates = this.state.players.filter((p) => p.id !== this.playerId && !p.bankrupt);
+    if (candidates.length === 0) return;
+
+    const chosenTarget =
+      targetPlayerId && candidates.some((c) => c.id === targetPlayerId)
+        ? targetPlayerId
+        : candidates[0].id;
+
+    this.tradeDraft = {
+      toPlayerId: chosenTarget,
+      offeredCash: 0,
+      requestedCash: 0,
+      offeredProperties: new Set<number>(),
+      requestedProperties: new Set<number>(),
+      offeredJailCards: 0,
+      requestedJailCards: 0,
+    };
+    this.manualModal = { kind: 'trade' };
+    this.render();
+  }
+
+  openHelp(): void {
+    this.manualModal = { kind: 'help' };
+    this.render();
+  }
+
+  closeAll(): void {
+    this.stopAuctionTicker();
+    this.lastAuctionRenderKey = null;
+    this.manualModal = { kind: 'none' };
+    this.tradeDraft = null;
+    this.root.innerHTML = '';
+    this.root.classList.add('is-hidden');
+  }
+
+  private dismissManualModal(): void {
+    const wasTile = this.manualModal.kind === 'tile';
+    this.manualModal = { kind: 'none' };
+    this.tradeDraft = null;
+    if (wasTile) {
+      this.callbacks.onCloseTile();
+    }
+    this.render();
+  }
+
+  private render(): void {
+    const state = this.state;
+    const playerId = this.playerId;
+
+    if (!state || !playerId || state.status === 'lobby') {
+      this.closeAll();
+      return;
+    }
+
+    // Priority 1: Victory Modal
+    if (state.status === 'finished') {
+      this.stopAuctionTicker();
+      this.lastAuctionRenderKey = null;
+      this.root.classList.remove('is-hidden');
+      this.renderVictoryModal(state);
+      return;
+    }
+
+    // Priority 2: Live Auction Overlay
+    if (state.phase === 'auction' && state.auction) {
+      this.root.classList.remove('is-hidden');
+      this.renderAuctionModal(state, playerId);
+      return;
+    }
+    this.stopAuctionTicker();
+    this.lastAuctionRenderKey = null;
+
+    // Priority 3: Incoming / Active Trade involving player
+    if (
+      state.activeTrade &&
+      (state.activeTrade.toPlayerId === playerId || state.activeTrade.fromPlayerId === playerId)
+    ) {
+      this.root.classList.remove('is-hidden');
+      this.renderActiveTradeModal(state, playerId, state.activeTrade);
+      return;
+    }
+
+    // Priority 4: Unseen Amba Rush / Savta's Secret Card Reveal
+    if (state.lastCard && state.lastCard.drawnAt !== this.dismissedCardAt) {
+      this.root.classList.remove('is-hidden');
+      this.renderCardRevealModal(state);
+      return;
+    }
+
+    // Priority 5: Manual modals
+    if (this.manualModal.kind === 'tile') {
+      this.root.classList.remove('is-hidden');
+      this.renderTileModal(state, playerId, this.manualModal.tileIndex);
+      return;
+    }
+    if (this.manualModal.kind === 'portfolio') {
+      this.root.classList.remove('is-hidden');
+      this.renderPortfolioModal(state, playerId);
+      return;
+    }
+    if (this.manualModal.kind === 'trade') {
+      this.root.classList.remove('is-hidden');
+      const activeId =
+        document.activeElement instanceof HTMLInputElement &&
+        this.root.contains(document.activeElement)
+          ? document.activeElement.id
+          : null;
+      this.renderTradeComposerModal(state, playerId);
+      if (activeId) {
+        const restored = this.root.querySelector<HTMLInputElement>(`#${activeId}`);
+        if (restored) {
+          restored.focus();
+          const len = restored.value.length;
+          try {
+            restored.setSelectionRange(len, len);
+          } catch {
+            // type="number" doesn't support setSelectionRange in all browsers
+          }
+        }
+      }
+      return;
+    }
+    if (this.manualModal.kind === 'help') {
+      this.root.classList.remove('is-hidden');
+      this.renderHelpModal();
+      return;
+    }
+
+    // Nothing to show
+    this.root.innerHTML = '';
+    this.root.classList.add('is-hidden');
+  }
+
+  // =========================================================================
+  // Rule Helpers
+  // =========================================================================
+
+  private ownsFullGroup(state: GameState, ownerId: string, group: ColorGroup): boolean {
+    return getGroupTiles(group).every((t) => state.properties[t.index]?.ownerId === ownerId);
+  }
+
+  private canBuild(
+    state: GameState,
+    playerId: string,
+    tile: BoardTile,
+  ): { ok: boolean; reason?: string } {
+    if (tile.type !== 'property' || !tile.colorGroup || !tile.houseCost) {
+      return { ok: false, reason: 'Only street districts can add Pita Bastas.' };
+    }
+    const isMyTurn = state.turnOrder[state.currentTurnIndex] === playerId;
+    if (!isMyTurn || (state.phase !== 'preRoll' && state.phase !== 'postRoll')) {
+      return { ok: false, reason: 'Build on your turn before or after rolling.' };
+    }
+    const prop = state.properties[tile.index];
+    const me = state.players.find((p) => p.id === playerId);
+    if (!prop || !me || prop.ownerId !== playerId) {
+      return { ok: false, reason: 'You do not own this tile.' };
+    }
+    if (!this.ownsFullGroup(state, playerId, tile.colorGroup)) {
+      return { ok: false, reason: 'Own the full district to build Pita Bastas.' };
+    }
+    const groupTiles = getGroupTiles(tile.colorGroup);
+    if (groupTiles.some((t) => state.properties[t.index]?.mortgaged)) {
+      return { ok: false, reason: 'Unmortgage all tiles in this district first.' };
+    }
+    if (prop.level >= 5) {
+      return { ok: false, reason: 'Maxed out at Shipudiya Palace!' };
+    }
+    const minLevel = Math.min(...groupTiles.map((t) => state.properties[t.index]?.level ?? 0));
+    if (prop.level > minLevel) {
+      return { ok: false, reason: 'Build evenly across the district!' };
+    }
+    if (me.cash < tile.houseCost) {
+      return { ok: false, reason: `Need ${CURRENCY_SYMBOL}${tile.houseCost} to upgrade.` };
+    }
+    return { ok: true };
+  }
+
+  private canSell(
+    state: GameState,
+    playerId: string,
+    tile: BoardTile,
+  ): { ok: boolean; reason?: string } {
+    if (tile.type !== 'property' || !tile.colorGroup || !tile.houseCost) {
+      return { ok: false };
+    }
+    const isMyTurn = state.turnOrder[state.currentTurnIndex] === playerId;
+    const inDebt = state.phase === 'debt' && state.debt?.playerId === playerId;
+    if (!inDebt && (!isMyTurn || (state.phase !== 'preRoll' && state.phase !== 'postRoll'))) {
+      return { ok: false };
+    }
+    const prop = state.properties[tile.index];
+    if (!prop || prop.ownerId !== playerId || prop.level <= 0) {
+      return { ok: false };
+    }
+    const groupTiles = getGroupTiles(tile.colorGroup);
+    const maxLevel = Math.max(...groupTiles.map((t) => state.properties[t.index]?.level ?? 0));
+    if (prop.level < maxLevel) {
+      return { ok: false, reason: 'Sell evenly from the tallest Pita Basta first!' };
+    }
+    return { ok: true };
+  }
+
+  private canMortgage(
+    state: GameState,
+    playerId: string,
+    tile: BoardTile,
+  ): { ok: boolean; reason?: string } {
+    if (!isOwnableTile(tile) || !tile.mortgageValue) return { ok: false };
+    const isMyTurn = state.turnOrder[state.currentTurnIndex] === playerId;
+    const inDebt = state.phase === 'debt' && state.debt?.playerId === playerId;
+    if (!inDebt && (!isMyTurn || (state.phase !== 'preRoll' && state.phase !== 'postRoll'))) {
+      return { ok: false };
+    }
+    const prop = state.properties[tile.index];
+    if (!prop || prop.ownerId !== playerId || prop.mortgaged) return { ok: false };
+    if (tile.colorGroup) {
+      const hasBuildings = getGroupTiles(tile.colorGroup).some(
+        (t) => (state.properties[t.index]?.level ?? 0) > 0,
+      );
+      if (hasBuildings) {
+        return { ok: false, reason: 'Sell all Pita Bastas in this district before mortgaging.' };
+      }
+    }
+    return { ok: true };
+  }
+
+  private canUnmortgage(
+    state: GameState,
+    playerId: string,
+    tile: BoardTile,
+  ): { ok: boolean; reason?: string } {
+    if (!isOwnableTile(tile) || !tile.mortgageValue) return { ok: false };
+    const isMyTurn = state.turnOrder[state.currentTurnIndex] === playerId;
+    if (!isMyTurn || (state.phase !== 'preRoll' && state.phase !== 'postRoll'))
+      return { ok: false };
+    const prop = state.properties[tile.index];
+    const me = state.players.find((p) => p.id === playerId);
+    if (!prop || !me || prop.ownerId !== playerId || !prop.mortgaged) return { ok: false };
+    const cost = Math.ceil(tile.mortgageValue * 1.1);
+    if (me.cash < cost)
+      return { ok: false, reason: `Need ${CURRENCY_SYMBOL}${cost} to unmortgage.` };
+    return { ok: true };
+  }
+
+  private isTradableProperty(state: GameState, tileIndex: number): boolean {
+    const tile = getTile(tileIndex);
+    if (!isOwnableTile(tile)) return false;
+    if (!tile.colorGroup) return true;
+    return getGroupTiles(tile.colorGroup).every(
+      (t) => (state.properties[t.index]?.level ?? 0) === 0,
+    );
+  }
+
+  private computeNetWorth(state: GameState, player: PlayerState): number {
+    let total = player.cash;
+    for (const prop of Object.values(state.properties)) {
+      if (prop.ownerId !== player.id) continue;
+      const tile = getTile(prop.tileIndex);
+      total += prop.mortgaged ? (tile.mortgageValue ?? 0) : (tile.price ?? 0);
+      total += Math.floor((tile.houseCost ?? 0) * 0.5) * prop.level;
+    }
+    return total;
+  }
+
+  // =========================================================================
+  // 1. Tile / Deed Card Modal
+  // =========================================================================
+
+  private renderTileModal(state: GameState, playerId: string, tileIndex: number): void {
+    const tile = getTile(tileIndex);
+    const prop = state.properties[tileIndex];
+    const owner = prop?.ownerId ? (state.players.find((p) => p.id === prop.ownerId) ?? null) : null;
+    const isMyTurn = state.turnOrder[state.currentTurnIndex] === playerId;
+    const me = state.players.find((p) => p.id === playerId) ?? null;
+
+    if (!isOwnableTile(tile)) {
+      const specialInfo = this.getSpecialTileDescription(state, tile);
+      this.root.innerHTML = `
+        <div class="modal-backdrop" id="modal-backdrop">
+          <div class="modal-card deed-card">
+            <button type="button" class="modal-close-btn" id="modal-close">✕</button>
+            <div class="deed-header" style="background: #fef3c7;">
+              <div class="deed-district">${escapeHtml(tile.type.toUpperCase())}</div>
+              <h2 class="deed-title">${escapeHtml(tile.name)}</h2>
+            </div>
+            <p style="font-weight: 800; text-align: center; line-height: 1.45; margin: 10px 0 16px;">
+              ${escapeHtml(specialInfo)}
+            </p>
+            <div class="deed-actions">
+              <button type="button" class="btn btn-gold" id="modal-ok-btn">Got It!</button>
+            </div>
+          </div>
+        </div>
+      `;
+      this.bindBackdropClose();
+      this.root
+        .querySelector('#modal-ok-btn')
+        ?.addEventListener('click', () => this.dismissManualModal());
+      return;
+    }
+
+    const headerBg = tile.colorGroup
+      ? COLOR_GROUP_HEX[tile.colorGroup]
+      : tile.type === 'hub'
+        ? '#0ea5e9'
+        : '#84cc16';
+    const headerFg = isLightColor(headerBg) ? '#3b1f12' : '#ffffff';
+    const districtLabel = tile.colorGroup
+      ? COLOR_GROUP_NAMES[tile.colorGroup]
+      : tile.type === 'hub'
+        ? 'Delivery Hub'
+        : 'Kitchen Utility';
+
+    const level = prop?.level ?? 0;
+    const hasMonopoly = Boolean(
+      owner && tile.colorGroup && this.ownsFullGroup(state, owner.id, tile.colorGroup),
+    );
+
+    let rentTableHtml = '';
+    if (tile.type === 'property' && tile.rent) {
+      const rows = [
+        {
+          label: 'Base Rent',
+          val: `${CURRENCY_SYMBOL}${tile.rent[0]}`,
+          active: level === 0 && !hasMonopoly,
+        },
+        {
+          label: 'Full District (2×)',
+          val: `${CURRENCY_SYMBOL}${tile.rent[0] * 2}`,
+          active: level === 0 && hasMonopoly,
+        },
+        { label: '🥙 1 Pita Basta', val: `${CURRENCY_SYMBOL}${tile.rent[1]}`, active: level === 1 },
+        {
+          label: '🥙🥙 2 Pita Bastas',
+          val: `${CURRENCY_SYMBOL}${tile.rent[2]}`,
+          active: level === 2,
+        },
+        {
+          label: '🥙🥙🥙 3 Pita Bastas',
+          val: `${CURRENCY_SYMBOL}${tile.rent[3]}`,
+          active: level === 3,
+        },
+        {
+          label: '🥙🥙🥙🥙 4 Pita Bastas',
+          val: `${CURRENCY_SYMBOL}${tile.rent[4]}`,
+          active: level === 4,
+        },
+        {
+          label: '👑 Shipudiya Palace',
+          val: `${CURRENCY_SYMBOL}${tile.rent[5]}`,
+          active: level === 5,
+        },
+      ];
+      rentTableHtml = `
+        <table class="deed-rent-table">
+          ${rows
+            .map(
+              (r) => `<tr class="${r.active && owner && !prop?.mortgaged ? 'is-current-rent' : ''}">
+                <td>${r.label}</td>
+                <td>${r.val}</td>
+              </tr>`,
+            )
+            .join('')}
+        </table>
+      `;
+    } else if (tile.type === 'hub') {
+      const ownedHubs = owner
+        ? Object.values(state.properties).filter(
+            (p) => p.ownerId === owner.id && getTile(p.tileIndex).type === 'hub',
+          ).length
+        : 0;
+      rentTableHtml = `
+        <table class="deed-rent-table">
+          ${[1, 2, 3, 4]
+            .map(
+              (n) => `<tr class="${ownedHubs === n && !prop?.mortgaged ? 'is-current-rent' : ''}">
+                <td>🛵 ${n} Transit/Delivery Hub${n > 1 ? 's' : ''} Owned</td>
+                <td>${CURRENCY_SYMBOL}${25 * 2 ** (n - 1)}</td>
+              </tr>`,
+            )
+            .join('')}
+        </table>
+      `;
+    } else if (tile.type === 'utility') {
+      rentTableHtml = `
+        <table class="deed-rent-table">
+          <tr><td>⚡ 1 Kitchen Utility Owned</td><td>4 × Dice Roll</td></tr>
+          <tr><td>⚡⚡ Both Utilities Owned</td><td>10 × Dice Roll</td></tr>
+        </table>
+      `;
+    }
+
+    const levelIcons =
+      level === 5
+        ? '👑 Shipudiya Palace'
+        : level > 0
+          ? `${'🥙'.repeat(level)} (${level} Pita Basta${level > 1 ? 's' : ''})`
+          : 'No Pita Bastas yet';
+
+    const ownerBanner = owner
+      ? `<div style="display:flex;align-items:center;justify-content:space-between;padding:7px 10px;border-radius:12px;background:#fef3c7;border:2px solid var(--espresso);margin-bottom:10px;font-weight:800;font-size:0.86rem;">
+          <span>Owner: ${escapeHtml(owner.name)}</span>
+          <span>${prop?.mortgaged ? '🔒 MORTGAGED' : levelIcons}</span>
+        </div>`
+      : `<div style="text-align:center;padding:6px;border-radius:12px;background:#dcfce7;border:2px solid var(--espresso);margin-bottom:10px;font-weight:800;font-size:0.86rem;">
+          ✨ Available For Purchase!
+        </div>`;
+
+    const actionButtons: string[] = [];
+
+    if (
+      isMyTurn &&
+      state.phase === 'awaitingBuyDecision' &&
+      state.pendingTileIndex === tileIndex &&
+      me
+    ) {
+      const price = tile.price ?? 0;
+      actionButtons.push(`
+        <button type="button" class="btn btn-primary" id="deed-buy" ${me.cash >= price ? '' : 'disabled'}>
+          🛒 Buy (${CURRENCY_SYMBOL}${price})
+        </button>
+        <button type="button" class="btn btn-saffron" id="deed-auction">
+          🔨 Auction
+        </button>
+      `);
+    }
+
+    if (owner?.id === playerId) {
+      const buildCheck = this.canBuild(state, playerId, tile);
+      const sellCheck = this.canSell(state, playerId, tile);
+      const mortCheck = this.canMortgage(state, playerId, tile);
+      const unmortCheck = this.canUnmortgage(state, playerId, tile);
+
+      if (tile.type === 'property' && tile.houseCost) {
+        actionButtons.push(`
+          <button type="button" class="btn btn-primary btn-sm" id="deed-build" ${buildCheck.ok ? '' : `disabled title="${escapeHtml(buildCheck.reason ?? '')}"`}>
+            🏗️ Build (${CURRENCY_SYMBOL}${tile.houseCost})
+          </button>
+        `);
+        if (level > 0) {
+          actionButtons.push(`
+            <button type="button" class="btn btn-gold btn-sm" id="deed-sell" ${sellCheck.ok ? '' : `disabled title="${escapeHtml(sellCheck.reason ?? '')}"`}>
+              💰 Sell Basta (+${CURRENCY_SYMBOL}${Math.floor(tile.houseCost / 2)})
+            </button>
+          `);
+        }
+      }
+      if (!prop?.mortgaged) {
+        actionButtons.push(`
+          <button type="button" class="btn btn-paprika btn-sm" id="deed-mortgage" ${mortCheck.ok ? '' : `disabled title="${escapeHtml(mortCheck.reason ?? '')}"`}>
+            🏦 Mortgage (+${CURRENCY_SYMBOL}${tile.mortgageValue ?? 0})
+          </button>
+        `);
+      } else {
+        const unmortCost = Math.ceil((tile.mortgageValue ?? 0) * 1.1);
+        actionButtons.push(`
+          <button type="button" class="btn btn-teal btn-sm" id="deed-unmortgage" ${unmortCheck.ok ? '' : `disabled title="${escapeHtml(unmortCheck.reason ?? '')}"`}>
+            🔓 Unmortgage (-${CURRENCY_SYMBOL}${unmortCost})
+          </button>
+        `);
+      }
+    }
+
+    this.root.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal-card deed-card">
+          <button type="button" class="modal-close-btn" id="modal-close">✕</button>
+          <div class="deed-header" style="background: ${headerBg}; color: ${headerFg};">
+            <div class="deed-district">${escapeHtml(districtLabel)}</div>
+            <h2 class="deed-title">${escapeHtml(tile.name)}</h2>
+          </div>
+
+          ${ownerBanner}
+
+          <div class="deed-price-row">
+            <span>🏷️ Price: ${CURRENCY_SYMBOL}${tile.price ?? 0}</span>
+            ${tile.houseCost ? `<span>🏗️ Basta: ${CURRENCY_SYMBOL}${tile.houseCost}</span>` : ''}
+            <span>🏦 Mortgage: ${CURRENCY_SYMBOL}${tile.mortgageValue ?? 0}</span>
+          </div>
+
+          ${rentTableHtml}
+
+          <div class="deed-actions">
+            ${actionButtons.join('')}
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.bindBackdropClose();
+    this.root.querySelector('#deed-buy')?.addEventListener('click', () => {
+      this.manualModal = { kind: 'none' };
+      this.callbacks.onBuyProperty();
+    });
+    this.root.querySelector('#deed-auction')?.addEventListener('click', () => {
+      this.manualModal = { kind: 'none' };
+      this.callbacks.onDeclineProperty();
+    });
+    this.root.querySelector('#deed-build')?.addEventListener('click', () => {
+      this.callbacks.onBuildUpgrade(tileIndex);
+    });
+    this.root.querySelector('#deed-sell')?.addEventListener('click', () => {
+      this.callbacks.onSellUpgrade(tileIndex);
+    });
+    this.root.querySelector('#deed-mortgage')?.addEventListener('click', () => {
+      this.callbacks.onMortgage(tileIndex);
+    });
+    this.root.querySelector('#deed-unmortgage')?.addEventListener('click', () => {
+      this.callbacks.onUnmortgage(tileIndex);
+    });
+  }
+
+  private getSpecialTileDescription(state: GameState, tile: BoardTile): string {
+    switch (tile.type) {
+      case 'go':
+        return state.settings.doubleGoBonus
+          ? `Collect ${CURRENCY_SYMBOL}200 passing Tahana Merkazit (GO) — or ${CURRENCY_SYMBOL}400 if you land right on it!`
+          : `Collect ${CURRENCY_SYMBOL}200 every time your chef passes or lands on Tahana Merkazit (GO)!`;
+      case 'jail':
+        return `Just visiting Misrad HaBriut — unless you failed an audit! Pay ${CURRENCY_SYMBOL}${JAIL_BAIL} bail, use a Clean Audit Pass, or roll doubles.`;
+      case 'freeParking':
+        return state.settings.freeParkingPot
+          ? `Free Amba & Chips! Current Amba Pot waiting here: ${CURRENCY_SYMBOL}${state.freeParkingPot.toLocaleString()}.`
+          : 'Take a breather, dip your chips in fresh Amba, and watch the grill!';
+      case 'goToJail':
+        return `Misrad HaBriut Inspector caught your grill! Go straight to Audit without collecting ${CURRENCY_SYMBOL}200 at Tahana Merkazit.`;
+      case 'tax':
+        return `Pay ${CURRENCY_SYMBOL}${tile.taxAmount ?? 0} kitchen fee${state.settings.freeParkingPot ? ' (goes into the Amba Pot!)' : ''}.`;
+      case 'chance':
+        return 'Draw a spicy Amba Rush card when you land here!';
+      case 'community':
+        return "Draw a nostalgic Savta's Secret card when you land here!";
+      default:
+        return tile.subtitle ?? tile.name;
+    }
+  }
+
+  // =========================================================================
+  // 2. Live Multi-Player Auction Panel (with 200ms countdown bar ticker)
+  // =========================================================================
+
+  private renderAuctionModal(state: GameState, playerId: string): void {
+    const auction = state.auction;
+    if (!auction) return;
+
+    const renderKey = [
+      auction.tileIndex,
+      auction.highestBid,
+      auction.highestBidderId ?? 'none',
+      auction.passedPlayerIds.join(','),
+      auction.endsAt,
+    ].join('|');
+
+    if (this.lastAuctionRenderKey === renderKey && this.root.querySelector('#auction-timer-fill')) {
+      this.updateAuctionTimerUI(auction.endsAt);
+      this.ensureAuctionTicker();
+      return;
+    }
+    this.lastAuctionRenderKey = renderKey;
+
+    const tile = getTile(auction.tileIndex);
+    const me = state.players.find((p) => p.id === playerId) ?? null;
+    const highestBidder = auction.highestBidderId
+      ? (state.players.find((p) => p.id === auction.highestBidderId) ?? null)
+      : null;
+
+    const hasPassed = auction.passedPlayerIds.includes(playerId);
+    const isHighestBidder = auction.highestBidderId === playerId;
+    const isBankrupt = Boolean(me?.bankrupt);
+    const canAct = Boolean(me && !isBankrupt && !hasPassed && !isHighestBidder);
+
+    const headerBg = tile.colorGroup
+      ? COLOR_GROUP_HEX[tile.colorGroup]
+      : tile.type === 'hub'
+        ? '#0ea5e9'
+        : '#84cc16';
+    const headerFg = isLightColor(headerBg) ? '#3b1f12' : '#ffffff';
+
+    const minNextBid = auction.highestBid + 1;
+    const quickAmounts = [10, 50, 100].map((inc) => auction.highestBid + inc);
+
+    const participantsHtml = state.players
+      .filter((p) => !p.bankrupt)
+      .map((p) => {
+        const pieceDef = PIECE_CATALOG.find((x) => x.id === p.piece) ?? PIECE_CATALOG[0];
+        const passed = auction.passedPlayerIds.includes(p.id);
+        const leading = auction.highestBidderId === p.id;
+        return `
+          <span class="badge ${leading ? 'badge-host' : passed ? 'badge-bankrupt' : ''}">
+            ${pieceDef.emoji} ${escapeHtml(p.name)} ${leading ? '👑' : passed ? 'Passed' : ''}
+          </span>
+        `;
+      })
+      .join('');
+
+    this.root.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-card">
+          <div class="deed-header" style="background: ${headerBg}; color: ${headerFg}; padding: 12px 16px;">
+            <div class="deed-district">🔨 LIVE KITCHEN AUCTION</div>
+            <h2 class="deed-title">${escapeHtml(tile.name)} (List ${CURRENCY_SYMBOL}${tile.price ?? 0})</h2>
+          </div>
+
+          <div style="display:flex;justify-content:space-between;align-items:center;font-weight:800;font-size:0.86rem;">
+            <span>Time Remaining</span>
+            <span id="auction-seconds-label">--s</span>
+          </div>
+          <div class="auction-timer-track">
+            <div class="auction-timer-fill" id="auction-timer-fill" style="width: 100%;"></div>
+          </div>
+
+          <div class="auction-bid-box">
+            <div>
+              <div style="font-size:0.76rem;font-weight:800;text-transform:uppercase;color:var(--espresso-soft);">
+                Current Highest Bid
+              </div>
+              <div style="font-family:var(--font-display);font-size:1.7rem;font-weight:900;color:var(--mint-dark);">
+                ${CURRENCY_SYMBOL}${auction.highestBid.toLocaleString()}
+              </div>
+            </div>
+            <div style="text-align:right;">
+              <div style="font-size:0.76rem;font-weight:800;text-transform:uppercase;color:var(--espresso-soft);">
+                Leading Chef
+              </div>
+              <div style="font-weight:900;font-size:1rem;">
+                ${highestBidder ? escapeHtml(highestBidder.name) : 'No bids yet'}
+              </div>
+            </div>
+          </div>
+
+          <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:12px;">
+            ${participantsHtml}
+          </div>
+
+          ${
+            me
+              ? `<div style="font-size:0.84rem;font-weight:800;margin-bottom:8px;text-align:center;">
+                  Your Cash: ${CURRENCY_SYMBOL}${me.cash.toLocaleString()}
+                  ${isHighestBidder ? ' · 👑 You hold the highest bid!' : hasPassed ? ' · ✋ You passed' : ''}
+                </div>`
+              : ''
+          }
+
+          <div class="auction-quick-bids">
+            ${quickAmounts
+              .map((amt, idx) => {
+                const inc = [10, 50, 100][idx];
+                const disabled = !canAct || !me || me.cash < amt;
+                return `<button type="button" class="btn btn-primary" data-quick-bid="${amt}" ${disabled ? 'disabled' : ''}>
+                  +${CURRENCY_SYMBOL}${inc} (${CURRENCY_SYMBOL}${amt})
+                </button>`;
+              })
+              .join('')}
+          </div>
+
+          <div class="auction-custom-row">
+            <input
+              type="number"
+              id="auction-custom-input"
+              class="cartoon-input"
+              min="${minNextBid}"
+              max="${me?.cash ?? 0}"
+              value="${Math.min(me?.cash ?? minNextBid, Math.max(minNextBid, auction.highestBid + 25))}"
+              ${canAct ? '' : 'disabled'}
+            />
+            <button type="button" class="btn btn-gold" id="auction-custom-btn" ${canAct ? '' : 'disabled'}>
+              Bid
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class="btn btn-paprika"
+            style="width:100%;"
+            id="auction-pass-btn"
+            ${canAct ? '' : 'disabled'}
+          >
+            ✋ PASS AUCTION
+          </button>
+        </div>
+      </div>
+    `;
+
+    for (const btn of this.root.querySelectorAll<HTMLButtonElement>('[data-quick-bid]')) {
+      btn.addEventListener('click', () => {
+        const amt = Number(btn.dataset.quickBid);
+        if (Number.isFinite(amt)) this.callbacks.onPlaceBid(amt);
+      });
+    }
+
+    const customInput = this.root.querySelector<HTMLInputElement>('#auction-custom-input');
+    this.root.querySelector('#auction-custom-btn')?.addEventListener('click', () => {
+      const val = Math.floor(Number(customInput?.value ?? 0));
+      if (Number.isFinite(val) && val > auction.highestBid) {
+        this.callbacks.onPlaceBid(val);
+      }
+    });
+
+    this.root.querySelector('#auction-pass-btn')?.addEventListener('click', () => {
+      this.callbacks.onPassAuction();
+    });
+
+    this.updateAuctionTimerUI(auction.endsAt);
+    this.ensureAuctionTicker();
+  }
+
+  private ensureAuctionTicker(): void {
+    if (this.auctionTickTimer !== null) return;
+    this.auctionTickTimer = window.setInterval(() => {
+      if (!this.state || this.state.phase !== 'auction' || !this.state.auction) {
+        this.stopAuctionTicker();
+        return;
+      }
+      this.updateAuctionTimerUI(this.state.auction.endsAt);
+    }, 200);
+  }
+
+  private stopAuctionTicker(): void {
+    if (this.auctionTickTimer !== null) {
+      window.clearInterval(this.auctionTickTimer);
+      this.auctionTickTimer = null;
+    }
+  }
+
+  private updateAuctionTimerUI(endsAt: number): void {
+    const remainingMs = Math.max(0, endsAt - Date.now());
+    const pct = Math.min(100, Math.max(0, (remainingMs / AUCTION_DURATION_MS) * 100));
+    const fill = this.root.querySelector<HTMLElement>('#auction-timer-fill');
+    const label = this.root.querySelector<HTMLElement>('#auction-seconds-label');
+    if (fill) fill.style.width = `${pct.toFixed(1)}%`;
+    if (label) label.textContent = `${(remainingMs / 1000).toFixed(1)}s`;
+  }
+
+  // =========================================================================
+  // 3. Amba Rush / Savta's Secret Card Reveal Modal
+  // =========================================================================
+
+  private renderCardRevealModal(state: GameState): void {
+    const activeCard = state.lastCard;
+    if (!activeCard) return;
+
+    const drawer = state.players.find((p) => p.id === activeCard.playerId);
+    const isChance = activeCard.card.deck === 'chance';
+
+    this.root.innerHTML = `
+      <div class="modal-backdrop" id="card-backdrop">
+        <div class="modal-card card-reveal ${isChance ? 'deck-chance' : 'deck-community'}">
+          <div class="card-deck-banner" style="background: ${isChance ? '#f59e0b' : '#0ea5e9'}; color: #fff;">
+            ${isChance ? '🥭 AMBA RUSH' : "👵 SAVTA'S SECRET"}
+          </div>
+          <div style="font-size: 0.85rem; font-weight: 800; color: var(--espresso-soft); margin-bottom: 8px;">
+            Drawn by ${escapeHtml(drawer?.name ?? 'Chef')}
+          </div>
+          <h2 style="font-family: var(--font-display); margin: 0 0 10px; font-size: 1.45rem;">
+            ${escapeHtml(activeCard.card.title)}
+          </h2>
+          <p style="font-weight: 800; font-size: 1.02rem; line-height: 1.45; margin: 0 0 18px;">
+            ${escapeHtml(activeCard.card.description)}
+          </p>
+          <button type="button" class="btn btn-gold btn-lg" id="btn-dismiss-card">
+            ✨ Got It!
+          </button>
+        </div>
+      </div>
+    `;
+
+    const dismiss = () => {
+      this.dismissedCardAt = activeCard.drawnAt;
+      this.render();
+    };
+    this.root.querySelector('#btn-dismiss-card')?.addEventListener('click', dismiss);
+    this.root.querySelector('#card-backdrop')?.addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) dismiss();
+    });
+  }
+
+  // =========================================================================
+  // 4. Trade Composer & Active Trade Offer Modal
+  // =========================================================================
+
+  private renderActiveTradeModal(state: GameState, playerId: string, trade: TradeOffer): void {
+    const fromPlayer = state.players.find((p) => p.id === trade.fromPlayerId);
+    const toPlayer = state.players.find((p) => p.id === trade.toPlayerId);
+    const isRecipient = trade.toPlayerId === playerId;
+
+    const renderPropChips = (indices: number[]) =>
+      indices.length === 0
+        ? '<div style="font-size:0.84rem;opacity:0.7;font-weight:700;">None</div>'
+        : indices
+            .map((idx) => {
+              const t = getTile(idx);
+              const color = t.colorGroup ? COLOR_GROUP_HEX[t.colorGroup] : '#0ea5e9';
+              return `<span class="badge" style="background:${color};color:${isLightColor(color) ? '#3b1f12' : '#fff'};margin:2px;">
+                ${escapeHtml(t.shortName)}
+              </span>`;
+            })
+            .join('');
+
+    this.root.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-card modal-card-wide" style="max-width: 580px;">
+          <h2 style="font-family:var(--font-display);margin:0 0 4px;text-align:center;">
+            🤝 Kitchen Trade Proposal
+          </h2>
+          <p style="margin:0 0 12px;text-align:center;font-weight:800;color:var(--espresso-soft);">
+            ${escapeHtml(fromPlayer?.name ?? 'Chef')} ⇄ ${escapeHtml(toPlayer?.name ?? 'Chef')}
+          </p>
+
+          <div class="trade-columns">
+            <div class="trade-side">
+              <div style="font-weight:900;margin-bottom:6px;">
+                ${escapeHtml(fromPlayer?.name ?? 'Sender')} Offers:
+              </div>
+              <div style="font-weight:800;margin-bottom:6px;">💵 Cash: ${CURRENCY_SYMBOL}${trade.offeredCash}</div>
+              <div style="font-weight:800;margin-bottom:6px;">🃏 Clean Audit Passes: ${trade.offeredJailCards}</div>
+              <div>${renderPropChips(trade.offeredProperties)}</div>
+            </div>
+            <div class="trade-side">
+              <div style="font-weight:900;margin-bottom:6px;">
+                ${escapeHtml(toPlayer?.name ?? 'Recipient')} Gives:
+              </div>
+              <div style="font-weight:800;margin-bottom:6px;">💵 Cash: ${CURRENCY_SYMBOL}${trade.requestedCash}</div>
+              <div style="font-weight:800;margin-bottom:6px;">🃏 Clean Audit Passes: ${trade.requestedJailCards}</div>
+              <div>${renderPropChips(trade.requestedProperties)}</div>
+            </div>
+          </div>
+
+          <div class="deed-actions" style="margin-top: 16px;">
+            ${
+              isRecipient
+                ? `<button type="button" class="btn btn-primary btn-lg" id="trade-accept">✅ Accept Trade</button>
+                   <button type="button" class="btn btn-paprika btn-lg" id="trade-decline">❌ Decline</button>`
+                : `<button type="button" class="btn btn-paprika" id="trade-cancel">❌ Cancel Offer</button>`
+            }
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.root.querySelector('#trade-accept')?.addEventListener('click', () => {
+      this.callbacks.onRespondTrade(trade.id, true);
+    });
+    this.root.querySelector('#trade-decline')?.addEventListener('click', () => {
+      this.callbacks.onRespondTrade(trade.id, false);
+    });
+    this.root.querySelector('#trade-cancel')?.addEventListener('click', () => {
+      this.callbacks.onCancelTrade(trade.id);
+    });
+  }
+
+  private renderTradeComposerModal(state: GameState, playerId: string): void {
+    const me = state.players.find((p) => p.id === playerId);
+    const others = state.players.filter((p) => p.id !== playerId && !p.bankrupt);
+
+    if (!me || others.length === 0) {
+      this.manualModal = { kind: 'none' };
+      this.render();
+      return;
+    }
+
+    if (!this.tradeDraft || !others.some((o) => o.id === this.tradeDraft?.toPlayerId)) {
+      this.tradeDraft = {
+        toPlayerId: others[0].id,
+        offeredCash: 0,
+        requestedCash: 0,
+        offeredProperties: new Set(),
+        requestedProperties: new Set(),
+        offeredJailCards: 0,
+        requestedJailCards: 0,
+      };
+    }
+
+    const draft = this.tradeDraft;
+    const partner = others.find((o) => o.id === draft.toPlayerId) ?? others[0];
+
+    const renderPropList = (
+      ownerId: string,
+      selectedSet: Set<number>,
+      side: 'offer' | 'request',
+    ) => {
+      const owned = Object.values(state.properties)
+        .filter((p) => p.ownerId === ownerId)
+        .sort((a, b) => a.tileIndex - b.tileIndex);
+
+      if (owned.length === 0) {
+        return '<div style="font-size:0.84rem;opacity:0.7;font-weight:700;padding:8px 0;">No properties owned.</div>';
+      }
+
+      return owned
+        .map((p) => {
+          const t = getTile(p.tileIndex);
+          const tradable = this.isTradableProperty(state, p.tileIndex);
+          const checked = selectedSet.has(p.tileIndex);
+          const color = t.colorGroup ? COLOR_GROUP_HEX[t.colorGroup] : '#0ea5e9';
+          return `
+            <label class="trade-prop-item ${checked ? 'is-checked' : ''} ${tradable ? '' : 'is-locked'}">
+              <input
+                type="checkbox"
+                data-trade-side="${side}"
+                data-tile-index="${p.tileIndex}"
+                ${checked ? 'checked' : ''}
+                ${tradable ? '' : 'disabled'}
+              />
+              <span style="width:12px;height:12px;border-radius:4px;border:1.5px solid var(--espresso);background:${color};flex-shrink:0;"></span>
+              <span style="flex:1;">${escapeHtml(t.shortName)}${p.mortgaged ? ' (M)' : ''}</span>
+              <span style="font-size:0.76rem;opacity:0.8;">${CURRENCY_SYMBOL}${t.price ?? 0}</span>
+            </label>
+          `;
+        })
+        .join('');
+    };
+
+    this.root.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal-card modal-card-wide">
+          <button type="button" class="modal-close-btn" id="modal-close">✕</button>
+          <h2 style="font-family:var(--font-display);margin:0 0 10px;">🤝 Propose Kitchen Trade</h2>
+
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <span class="field-label" style="margin:0;">Trade With:</span>
+            ${others
+              .map((o) => {
+                const piece = PIECE_CATALOG.find((x) => x.id === o.piece) ?? PIECE_CATALOG[0];
+                return `<button type="button" class="pill-choice ${o.id === partner.id ? 'is-active' : ''}" data-trade-partner="${escapeHtml(o.id)}">
+                  ${piece.emoji} ${escapeHtml(o.name)} (${CURRENCY_SYMBOL}${o.cash})
+                </button>`;
+              })
+              .join('')}
+          </div>
+
+          <div class="trade-columns">
+            <div class="trade-side">
+              <div style="font-weight:900;margin-bottom:8px;">You Give (${escapeHtml(me.name)})</div>
+              <label class="field-label">Cash (${CURRENCY_SYMBOL}0 – ${CURRENCY_SYMBOL}${me.cash})</label>
+              <input type="number" id="trade-offer-cash" class="cartoon-input" min="0" max="${me.cash}" value="${draft.offeredCash}" />
+              ${
+                me.getOutOfJailCards > 0
+                  ? `<div style="margin-top:8px;">
+                      <label class="field-label">Clean Audit Passes (max ${me.getOutOfJailCards})</label>
+                      <input type="number" id="trade-offer-jail" class="cartoon-input" min="0" max="${me.getOutOfJailCards}" value="${draft.offeredJailCards}" />
+                    </div>`
+                  : ''
+              }
+              <div class="trade-prop-list">${renderPropList(me.id, draft.offeredProperties, 'offer')}</div>
+            </div>
+
+            <div class="trade-side">
+              <div style="font-weight:900;margin-bottom:8px;">You Receive (${escapeHtml(partner.name)})</div>
+              <label class="field-label">Cash (${CURRENCY_SYMBOL}0 – ${CURRENCY_SYMBOL}${partner.cash})</label>
+              <input type="number" id="trade-req-cash" class="cartoon-input" min="0" max="${partner.cash}" value="${draft.requestedCash}" />
+              ${
+                partner.getOutOfJailCards > 0
+                  ? `<div style="margin-top:8px;">
+                      <label class="field-label">Clean Audit Passes (max ${partner.getOutOfJailCards})</label>
+                      <input type="number" id="trade-req-jail" class="cartoon-input" min="0" max="${partner.getOutOfJailCards}" value="${draft.requestedJailCards}" />
+                    </div>`
+                  : ''
+              }
+              <div class="trade-prop-list">${renderPropList(partner.id, draft.requestedProperties, 'request')}</div>
+            </div>
+          </div>
+
+          <div style="font-size:0.78rem;font-weight:700;color:var(--espresso-soft);margin-top:8px;">
+            Note: Properties in districts with Pita Bastas built cannot be traded until Bastas are sold.
+          </div>
+
+          <div class="deed-actions" style="margin-top: 14px;">
+            <button type="button" class="btn btn-primary btn-lg" id="btn-send-trade">
+              📨 Send Trade Offer
+            </button>
+            <button type="button" class="btn btn-cream" id="btn-cancel-compose">Cancel</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.bindBackdropClose();
+    this.root.querySelector('#btn-cancel-compose')?.addEventListener('click', () => {
+      this.dismissManualModal();
+    });
+
+    for (const btn of this.root.querySelectorAll<HTMLButtonElement>('[data-trade-partner]')) {
+      btn.addEventListener('click', () => {
+        const pid = btn.dataset.tradePartner;
+        if (pid && this.tradeDraft) {
+          this.tradeDraft.toPlayerId = pid;
+          this.tradeDraft.requestedProperties.clear();
+          this.tradeDraft.requestedCash = 0;
+          this.tradeDraft.requestedJailCards = 0;
+          this.renderTradeComposerModal(state, playerId);
+        }
+      });
+    }
+
+    this.root
+      .querySelector<HTMLInputElement>('#trade-offer-cash')
+      ?.addEventListener('input', (e) => {
+        if (this.tradeDraft) {
+          this.tradeDraft.offeredCash = Math.max(
+            0,
+            Math.min(me.cash, Math.floor(Number((e.target as HTMLInputElement).value) || 0)),
+          );
+        }
+      });
+    this.root.querySelector<HTMLInputElement>('#trade-req-cash')?.addEventListener('input', (e) => {
+      if (this.tradeDraft) {
+        this.tradeDraft.requestedCash = Math.max(
+          0,
+          Math.min(partner.cash, Math.floor(Number((e.target as HTMLInputElement).value) || 0)),
+        );
+      }
+    });
+    this.root
+      .querySelector<HTMLInputElement>('#trade-offer-jail')
+      ?.addEventListener('input', (e) => {
+        if (this.tradeDraft) {
+          this.tradeDraft.offeredJailCards = Math.max(
+            0,
+            Math.min(
+              me.getOutOfJailCards,
+              Math.floor(Number((e.target as HTMLInputElement).value) || 0),
+            ),
+          );
+        }
+      });
+    this.root.querySelector<HTMLInputElement>('#trade-req-jail')?.addEventListener('input', (e) => {
+      if (this.tradeDraft) {
+        this.tradeDraft.requestedJailCards = Math.max(
+          0,
+          Math.min(
+            partner.getOutOfJailCards,
+            Math.floor(Number((e.target as HTMLInputElement).value) || 0),
+          ),
+        );
+      }
+    });
+
+    for (const chk of this.root.querySelectorAll<HTMLInputElement>('[data-trade-side]')) {
+      chk.addEventListener('change', () => {
+        if (!this.tradeDraft) return;
+        const side = chk.dataset.tradeSide;
+        const idx = Number(chk.dataset.tileIndex);
+        const set =
+          side === 'offer'
+            ? this.tradeDraft.offeredProperties
+            : this.tradeDraft.requestedProperties;
+        if (chk.checked) set.add(idx);
+        else set.delete(idx);
+        chk.closest('.trade-prop-item')?.classList.toggle('is-checked', chk.checked);
+      });
+    }
+
+    this.root.querySelector('#btn-send-trade')?.addEventListener('click', () => {
+      if (!this.tradeDraft) return;
+      const offer: Omit<TradeOffer, 'id' | 'fromPlayerId' | 'createdAt'> = {
+        toPlayerId: this.tradeDraft.toPlayerId,
+        offeredCash: this.tradeDraft.offeredCash,
+        requestedCash: this.tradeDraft.requestedCash,
+        offeredProperties: Array.from(this.tradeDraft.offeredProperties),
+        requestedProperties: Array.from(this.tradeDraft.requestedProperties),
+        offeredJailCards: this.tradeDraft.offeredJailCards,
+        requestedJailCards: this.tradeDraft.requestedJailCards,
+      };
+      this.manualModal = { kind: 'none' };
+      this.tradeDraft = null;
+      this.callbacks.onProposeTrade(offer);
+      this.render();
+    });
+  }
+
+  // =========================================================================
+  // 5. Empire Portfolio Manager Modal
+  // =========================================================================
+
+  private renderPortfolioModal(state: GameState, playerId: string): void {
+    const owned = Object.values(state.properties)
+      .filter((p) => p.ownerId === playerId)
+      .sort((a, b) => a.tileIndex - b.tileIndex);
+
+    const cardsHtml =
+      owned.length === 0
+        ? `<div style="text-align:center;padding:24px;font-weight:800;color:var(--espresso-soft);">
+            You don't own any Shawarma properties yet! Land on unowned tiles and buy them up.
+          </div>`
+        : `<div class="portfolio-grid">
+            ${owned
+              .map((prop) => {
+                const tile = getTile(prop.tileIndex);
+                const stripColor = tile.colorGroup
+                  ? COLOR_GROUP_HEX[tile.colorGroup]
+                  : tile.type === 'hub'
+                    ? '#0ea5e9'
+                    : '#84cc16';
+                const buildCheck = this.canBuild(state, playerId, tile);
+                const sellCheck = this.canSell(state, playerId, tile);
+                const mortCheck = this.canMortgage(state, playerId, tile);
+                const unmortCheck = this.canUnmortgage(state, playerId, tile);
+
+                const levelText = prop.mortgaged
+                  ? '🔒 Mortgaged'
+                  : prop.level === 5
+                    ? '👑 Shipudiya Palace'
+                    : prop.level > 0
+                      ? `${'🥙'.repeat(prop.level)} (${prop.level})`
+                      : 'Base Lot';
+
+                return `
+                  <div class="portfolio-item">
+                    <div>
+                      <div class="portfolio-strip" style="background:${stripColor};"></div>
+                      <div style="font-weight:900;font-size:0.94rem;margin-top:7px;">
+                        ${escapeHtml(tile.name)}
+                      </div>
+                      <div style="font-size:0.78rem;font-weight:800;color:var(--espresso-soft);margin-top:2px;">
+                        ${levelText} · Value ${CURRENCY_SYMBOL}${tile.price ?? 0}
+                      </div>
+                    </div>
+                    <div style="display:flex;flex-wrap:wrap;gap:5px;">
+                      <button type="button" class="btn btn-cream btn-sm" data-port-inspect="${tile.index}">🔍</button>
+                      ${
+                        tile.type === 'property' && tile.houseCost
+                          ? `<button type="button" class="btn btn-primary btn-sm" data-port-build="${tile.index}" ${buildCheck.ok ? '' : 'disabled'}>+${CURRENCY_SYMBOL}${tile.houseCost} 🏗️</button>
+                             ${prop.level > 0 ? `<button type="button" class="btn btn-gold btn-sm" data-port-sell="${tile.index}" ${sellCheck.ok ? '' : 'disabled'}>Sell</button>` : ''}`
+                          : ''
+                      }
+                      ${
+                        !prop.mortgaged
+                          ? `<button type="button" class="btn btn-paprika btn-sm" data-port-mort="${tile.index}" ${mortCheck.ok ? '' : 'disabled'}>Mort +${CURRENCY_SYMBOL}${tile.mortgageValue ?? 0}</button>`
+                          : `<button type="button" class="btn btn-teal btn-sm" data-port-unmort="${tile.index}" ${unmortCheck.ok ? '' : 'disabled'}>Unmort</button>`
+                      }
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>`;
+
+    this.root.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal-card modal-card-wide">
+          <button type="button" class="modal-close-btn" id="modal-close">✕</button>
+          <h2 style="font-family:var(--font-display);margin:0 0 4px;">🏪 Your Shawarma Empire (${owned.length})</h2>
+          <p style="margin:0;font-size:0.86rem;font-weight:800;color:var(--espresso-soft);">
+            Own every tile in a color district to double base rent and build Pita Bastas up to a Shipudiya Palace!
+          </p>
+          ${cardsHtml}
+        </div>
+      </div>
+    `;
+
+    this.bindBackdropClose();
+    const portfolioActions: Array<[string, keyof DOMStringMap, (idx: number) => void]> = [
+      ['[data-port-inspect]', 'portInspect', (idx) => this.openTileInspector(idx)],
+      ['[data-port-build]', 'portBuild', (idx) => this.callbacks.onBuildUpgrade(idx)],
+      ['[data-port-sell]', 'portSell', (idx) => this.callbacks.onSellUpgrade(idx)],
+      ['[data-port-mort]', 'portMort', (idx) => this.callbacks.onMortgage(idx)],
+      ['[data-port-unmort]', 'portUnmort', (idx) => this.callbacks.onUnmortgage(idx)],
+    ];
+    for (const [selector, dataKey, handler] of portfolioActions) {
+      for (const btn of this.root.querySelectorAll<HTMLButtonElement>(selector)) {
+        btn.addEventListener('click', () => {
+          const idx = Number(btn.dataset[dataKey]);
+          if (Number.isFinite(idx)) handler(idx);
+        });
+      }
+    }
+  }
+
+  // =========================================================================
+  // 6. Victory Celebration Overlay
+  // =========================================================================
+
+  private renderVictoryModal(state: GameState): void {
+    const winner = state.players.find((p) => p.id === state.winnerId) ?? null;
+    const winnerPiece = winner
+      ? (PIECE_CATALOG.find((x) => x.id === winner.piece) ?? PIECE_CATALOG[0])
+      : PIECE_CATALOG[0];
+
+    const ranked = [...state.players]
+      .map((p) => ({
+        player: p,
+        netWorth: p.bankrupt ? 0 : this.computeNetWorth(state, p),
+      }))
+      .sort((a, b) => {
+        if (a.player.id === state.winnerId) return -1;
+        if (b.player.id === state.winnerId) return 1;
+        if (a.player.bankrupt !== b.player.bankrupt) return a.player.bankrupt ? 1 : -1;
+        return b.netWorth - a.netWorth;
+      });
+
+    this.root.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-card" style="text-align: center; max-width: 500px;">
+          <div class="victory-crown">👑</div>
+          <h2 style="font-family:var(--font-display);font-size:1.75rem;margin:6px 0 4px;">
+            SHAWARMA WARS CHAMPION!
+          </h2>
+          <p style="margin:0 0 14px;font-weight:900;font-size:1.08rem;color:var(--saffron-dark);">
+            ${winner ? `${winnerPiece.emoji} ${escapeHtml(winner.name)} conquers Israel's Shawarma Empire!` : 'Game Complete!'}
+          </p>
+
+          <div class="victory-board">
+            ${ranked
+              .map(({ player, netWorth }, i) => {
+                const piece = PIECE_CATALOG.find((x) => x.id === player.piece) ?? PIECE_CATALOG[0];
+                const isWinner = player.id === state.winnerId;
+                return `
+                  <div class="victory-row ${isWinner ? 'is-winner' : ''}">
+                    <div style="display:flex;align-items:center;gap:8px;">
+                      <span>#${i + 1}</span>
+                      <span>${piece.emoji}</span>
+                      <span>${escapeHtml(player.name)}</span>
+                    </div>
+                    <span>${player.bankrupt ? 'Bankrupt' : `${CURRENCY_SYMBOL}${netWorth.toLocaleString()}`}</span>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+
+          <button type="button" class="btn btn-primary btn-lg" id="btn-victory-lobby" style="width: 100%;">
+            🏠 Back to Kitchen Lobby
+          </button>
+        </div>
+      </div>
+    `;
+
+    this.root.querySelector('#btn-victory-lobby')?.addEventListener('click', () => {
+      this.callbacks.onBackToLobby();
+    });
+  }
+
+  // =========================================================================
+  // 7. Quick Rules & Controls Help Modal
+  // =========================================================================
+
+  private renderHelpModal(): void {
+    this.root.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal-card">
+          <button type="button" class="modal-close-btn" id="modal-close">✕</button>
+          <h2 style="font-family:var(--font-display);margin:0 0 10px;">📖 Shawarmoly: Israel 90s Chef Guide</h2>
+          <div style="display:flex;flex-direction:column;gap:9px;font-size:0.9rem;font-weight:700;line-height:1.4;">
+            <div>🥙 <strong>Goal:</strong> Buy iconic Israeli Shawarma spots, build Pita Bastas (1–4) and Shipudiya Palaces (5), and outlast rival chefs! Collect ${CURRENCY_SYMBOL}200 passing Tahana Merkazit (GO).</div>
+            <div>🥭 <strong>Amba Rush &amp; Savta's Secret:</strong> Land on special spaces for 90s Israel nostalgia twists, windfalls, or surprise kitchen fees.</div>
+            <div>🔨 <strong>Auctions:</strong> Decline to buy any unowned tile and it goes straight to a live multiplayer auction!</div>
+            <div>🎲 <strong>Doubles &amp; Misrad HaBriut:</strong> Roll doubles for a bonus roll—but 3 doubles in a row sends you straight to Misrad HaBriut (Audit)!</div>
+            <div>🤝 <strong>Trading &amp; Mortgaging:</strong> Trade tiles, ${CURRENCY_SYMBOL} cash, and Clean Audit Passes anytime, or mortgage unimproved tiles if cash runs low.</div>
+            <div>🍟 <strong>Free Amba &amp; Chips Pot:</strong> When enabled, kitchen taxes fill the Amba Pot; land on Free Amba &amp; Chips to scoop it all!</div>
+            <div style="padding:10px;border-radius:14px;background:var(--toum);border:2px solid var(--espresso);">
+              <strong>Controls:</strong><br/>
+              • Drag to orbit · Right-drag to pan · Scroll to zoom<br/>
+              • Click any 3D board tile to inspect/upgrade<br/>
+              • <code>Space</code> = Roll Dice · <code>C</code> = Cycle Camera
+            </div>
+          </div>
+          <div class="deed-actions" style="margin-top:14px;">
+            <button type="button" class="btn btn-gold" id="help-ok">Back to Kitchen</button>
+          </div>
+        </div>
+      </div>
+    `;
+    this.bindBackdropClose();
+    this.root.querySelector('#help-ok')?.addEventListener('click', () => this.dismissManualModal());
+  }
+
+  private bindBackdropClose(): void {
+    this.root.querySelector('#modal-close')?.addEventListener('click', () => {
+      this.dismissManualModal();
+    });
+    this.root.querySelector('#modal-backdrop')?.addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) {
+        this.dismissManualModal();
+      }
+    });
+  }
+}

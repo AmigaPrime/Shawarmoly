@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BOLD='\033[1m'
+CYAN='\033[0;36m'
+GREEN='\033[0;32m'
+RED='\033[0;31m'
+RESET='\033[0m'
+
+echo -e "${BOLD}${CYAN}[pre-commit] Running SHAWARMOLY quality gate (lint, typecheck, esm, coverage)...${RESET}"
+
+if command -v mise >/dev/null 2>&1; then
+  if mise run pre-commit; then
+    echo -e "${BOLD}${GREEN}[pre-commit] PASSED: All pre-commit checks succeeded.${RESET}"
+    exit 0
+  else
+    echo -e "${BOLD}${RED}[pre-commit] FAILED: Fix lint, typecheck, ESM import, or coverage errors before committing.${RESET}"
+    exit 1
+  fi
+else
+  echo -e "${CYAN}[pre-commit] mise not found; falling back to bun scripts...${RESET}"
+  if bun run lint && bun run typecheck && bun run check:esm && bun run test:coverage; then
+    echo -e "${BOLD}${GREEN}[pre-commit] PASSED: All pre-commit checks succeeded.${RESET}"
+    exit 0
+  else
+    echo -e "${BOLD}${RED}[pre-commit] FAILED: Fix lint, typecheck, ESM import, or coverage errors before committing.${RESET}"
+    exit 1
+  fi
+fi

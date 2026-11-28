@@ -1,0 +1,33 @@
+{
+  "name": "shawarmoly",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:server": "bun --watch server/main.ts",
+    "dev:client": "vite",
+    "dev": "bun run dev:server & bun run dev:client",
+    "build": "vite build",
+    "start": "bun server/main.ts",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "typecheck": "tsc --noEmit",
+    "check:esm": "bun scripts/check-esm-imports.ts",
+    "test": "bun test",
+    "test:coverage": "bun test --coverage",
+    "check": "bun run lint && bun run typecheck && bun run check:esm && bun run test:coverage && bun run build"
+  },
+  "dependencies": {
+    "three": "^0.174.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/bun": "latest",
+    "@types/node": "^22.13.10",
+    "@types/three": "^0.174.0",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}

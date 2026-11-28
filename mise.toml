@@ -1,0 +1,84 @@
+[tools]
+bun = "1.4.3"
+node = "22"
+
+[hooks]
+postinstall = "mise run hooks:install"
+
+[tasks.setup]
+description = "Install project dependencies and git hooks"
+run = """
+bun install
+mise run hooks:install
+"""
+
+[tasks."hooks:install"]
+description = "Configure git core.hooksPath to .githooks and ensure hooks are executable"
+run = """
+chmod +x .githooks/pre-commit .githooks/pre-push
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git config core.hooksPath .githooks
+  echo "Configured git core.hooksPath -> .githooks"
+else
+  echo "Not inside a git repository yet; skipped git config (run 'mise run hooks:install' after 'git init')"
+fi
+"""
+
+[tasks.dev]
+description = "Start the backend server and Vite dev client concurrently"
+run = "bun run dev"
+
+[tasks.start]
+description = "Start the production Bun server"
+run = "bun run start"
+
+[tasks.build]
+description = "Build the production Vite client bundle"
+run = "bun run build"
+
+[tasks.lint]
+description = "Run Biome lint, formatting, and import organization checks"
+run = "bun run lint"
+
+[tasks.format]
+description = "Auto-format code and organize imports with Biome"
+run = "bun run format"
+
+[tasks.typecheck]
+description = "Run strict TypeScript compiler checks"
+run = "bun run typecheck"
+
+[tasks."check:esm"]
+description = "Verify all relative imports in shared/, server/, and api/ use .js extensions"
+run = "bun run check:esm"
+
+[tasks.test]
+description = "Run Bun test suite with 100% coverage threshold"
+run = "bun test --coverage"
+
+[tasks.check]
+description = "Run full quality gate: lint, typecheck, check:esm, test, build"
+run = """
+mise run lint
+mise run typecheck
+mise run check:esm
+mise run test
+mise run build
+"""
+
+[tasks.pre-commit]
+description = "Run fast pre-commit quality gate"
+run = """
+mise run lint
+mise run typecheck
+mise run check:esm
+mise run test
+"""
+
+[tasks.pre-push]
+description = "Run full pre-push quality gate"
+run = "mise run check"
+
+[tasks.deploy]
+description = "Deploy to Vercel production"
+run = "bunx vercel --prod"

@@ -1,0 +1,1825 @@
+import {
+  BOARD_TILES,
+  CHANCE_CARDS,
+  COMMUNITY_CARDS,
+  getGroupTiles,
+  getTile,
+  isOwnableTile,
+} from '../shared/boardData.js';
+import {
+  AUCTION_DURATION_MS,
+  AUCTION_EXTEND_MS,
+  BOARD_SIZE,
+  DEFAULT_STARTING_CASH,
+  JAIL_BAIL,
+  JAIL_TILE_INDEX,
+  MAX_JAIL_TURNS,
+  MAX_PLAYERS,
+  MIN_PLAYERS,
+  PASS_GO_BONUS,
+  PIECE_CATALOG,
+} from '../shared/constants.js';
+import type {
+  ClientMessage,
+  ColorGroup,
+  GameCard,
+  GameEvent,
+  GameSettings,
+  GameState,
+  LogEntry,
+  PieceId,
+  PlayerState,
+  PropertyState,
+  TradeOffer,
+} from '../shared/types.js';
+
+export interface EngineResult {
+  state: GameState;
+  events: GameEvent[];
+  error?: string;
+}
+
+const MAX_LOGS = 60;
+
+function cloneState(state: GameState): GameState {
+  return structuredClone(state);
+}
+
+function errorResult(state: GameState, error: string): EngineResult {
+  return { state, events: [], error };
+}
+
+function pushLog(state: GameState, text: string, tone: LogEntry['tone'] = 'info'): void {
+  state.logs.push({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    timestamp: Date.now(),
+    text,
+    tone,
+  });
+  if (state.logs.length > MAX_LOGS) {
+    state.logs = state.logs.slice(-MAX_LOGS);
+  }
+}
+
+function findPlayer(state: GameState, playerId: string): PlayerState | undefined {
+  return state.players.find((p) => p.id === playerId);
+}
+
+export function createInitialGameState(
+  roomCode: string,
+  hostId: string,
+  settings?: Partial<GameSettings>,
+): GameState {
+  const properties: Record<number, PropertyState> = {};
+  for (const tile of BOARD_TILES) {
+    if (isOwnableTile(tile)) {
+      properties[tile.index] = {
+        tileIndex: tile.index,
+        ownerId: null,
+        level: 0,
+        mortgaged: false,
+      };
+    }
+  }
+
+  return {
+    roomCode,
+    status: 'lobby',
+    hostId,
+    settings: {
+      startingCash: settings?.startingCash ?? DEFAULT_STARTING_CASH,
+      freeParkingPot: settings?.freeParkingPot ?? true,
+      doubleGoBonus: settings?.doubleGoBonus ?? false,
+    },
+    players: [],
+    turnOrder: [],
+    currentTurnIndex: 0,
+    turnNumber: 0,
+    phase: 'preRoll',
+    properties,
+    lastDice: null,
+    pendingTileIndex: null,
+    auction: null,
+    activeTrade: null,
+    lastCard: null,
+    debt: null,
+    freeParkingPot: 0,
+    winnerId: null,
+    logs: [],
+  };
+}
+
+export function createPlayer(
+  id: string,
+  name: string,
+  piece: PieceId,
+  isBot: boolean,
+): PlayerState {
+  const catalogEntry = PIECE_CATALOG.find((p) => p.id === piece);
+  return {
+    id,
+    name,
+    piece,
+    color: catalogEntry?.color ?? '#ef4444',
+    isBot,
+    connected: true,
+    ready: isBot,
+    cash: DEFAULT_STARTING_CASH,
+    position: 0,
+    inJail: false,
+    jailTurns: 0,
+    getOutOfJailCards: 0,
+    bankrupt: false,
+    doublesCount: 0,
+  };
+}
+
+export function getCurrentPlayer(state: GameState): PlayerState | undefined {
+  if (state.turnOrder.length === 0) return undefined;
+  const currentId = state.turnOrder[state.currentTurnIndex];
+  return currentId ? state.players.find((p) => p.id === currentId) : undefined;
+}
+
+export function getPlayerNetWorth(state: GameState, playerId: string): number {
+  const player = findPlayer(state, playerId);
+  if (!player || player.bankrupt) return 0;
+
+  let total = player.cash;
+  for (const prop of Object.values(state.properties)) {
+    if (prop.ownerId !== playerId) continue;
+    const tile = getTile(prop.tileIndex);
+    const mortgageVal = tile.mortgageValue ?? Math.floor((tile.price ?? 0) / 2);
+    if (prop.mortgaged) {
+      total += mortgageVal;
+    } else {
+      total += tile.price ?? 0;
+    }
+    if (prop.level > 0 && tile.houseCost) {
+      total += Math.floor(tile.houseCost * prop.level * 0.5);
+    }
+  }
+  return total;
+}
+
+export function ownsFullGroup(state: GameState, playerId: string, group: ColorGroup): boolean {
+  const groupTiles = getGroupTiles(group);
+  return groupTiles.every((t) => state.properties[t.index]?.ownerId === playerId);
+}
+
+export function canBuildUpgrade(
+  state: GameState,
+  playerId: string,
+  tileIndex: number,
+): { ok: boolean; reason?: string } {
+  if (state.status !== 'playing') {
+    return { ok: false, reason: 'Game is not in progress' };
+  }
+  const current = getCurrentPlayer(state);
+  if (!current || current.id !== playerId) {
+    return { ok: false, reason: 'Only the active player can build upgrades' };
+  }
+  if (state.phase !== 'preRoll' && state.phase !== 'postRoll') {
+    return { ok: false, reason: 'Cannot build during this phase' };
+  }
+  const player = findPlayer(state, playerId);
+  if (!player || player.bankrupt) {
+    return { ok: false, reason: 'Player is not active' };
+  }
+  const tile = getTile(tileIndex);
+  if (tile.type !== 'property' || !tile.colorGroup || !tile.houseCost) {
+    return { ok: false, reason: 'Tile cannot be upgraded' };
+  }
+  const prop = state.properties[tileIndex];
+  if (!prop || prop.ownerId !== playerId) {
+    return { ok: false, reason: 'You do not own this property' };
+  }
+  if (!ownsFullGroup(state, playerId, tile.colorGroup)) {
+    return { ok: false, reason: 'Must own the entire district to build' };
+  }
+  const groupTiles = getGroupTiles(tile.colorGroup);
+  if (groupTiles.some((t) => state.properties[t.index]?.mortgaged)) {
+    return { ok: false, reason: 'Cannot build while a property in this district is mortgaged' };
+  }
+  if (prop.level >= 5) {
+    return { ok: false, reason: 'Already upgraded to a Shipudiya Palace' };
+  }
+  const minLevel = Math.min(...groupTiles.map((t) => state.properties[t.index]?.level ?? 0));
+  if (prop.level > minLevel) {
+    return { ok: false, reason: 'Must build evenly across the district' };
+  }
+  if (player.cash < tile.houseCost) {
+    return { ok: false, reason: `Need ₪${tile.houseCost} to upgrade` };
+  }
+  return { ok: true };
+}
+
+export function canSellUpgrade(
+  state: GameState,
+  playerId: string,
+  tileIndex: number,
+): { ok: boolean; reason?: string } {
+  if (state.status !== 'playing') {
+    return { ok: false, reason: 'Game is not in progress' };
+  }
+  const current = getCurrentPlayer(state);
+  const inDebt = state.phase === 'debt' && state.debt?.playerId === playerId;
+  const onOwnTurn =
+    current?.id === playerId && (state.phase === 'preRoll' || state.phase === 'postRoll');
+  if (!inDebt && !onOwnTurn) {
+    return { ok: false, reason: 'Can only sell upgrades on your turn or while settling debt' };
+  }
+  const player = findPlayer(state, playerId);
+  if (!player || player.bankrupt) {
+    return { ok: false, reason: 'Player is not active' };
+  }
+  const tile = getTile(tileIndex);
+  if (tile.type !== 'property' || !tile.colorGroup || !tile.houseCost) {
+    return { ok: false, reason: 'Tile has no upgrades' };
+  }
+  const prop = state.properties[tileIndex];
+  if (!prop || prop.ownerId !== playerId) {
+    return { ok: false, reason: 'You do not own this property' };
+  }
+  if (prop.level <= 0) {
+    return { ok: false, reason: 'No upgrades to sell on this property' };
+  }
+  const groupTiles = getGroupTiles(tile.colorGroup);
+  const maxLevel = Math.max(...groupTiles.map((t) => state.properties[t.index]?.level ?? 0));
+  if (prop.level < maxLevel) {
+    return { ok: false, reason: 'Must sell evenly across the district' };
+  }
+  return { ok: true };
+}
+
+export function canMortgage(
+  state: GameState,
+  playerId: string,
+  tileIndex: number,
+): { ok: boolean; reason?: string } {
+  if (state.status !== 'playing') {
+    return { ok: false, reason: 'Game is not in progress' };
+  }
+  const current = getCurrentPlayer(state);
+  const inDebt = state.phase === 'debt' && state.debt?.playerId === playerId;
+  const onOwnTurn =
+    current?.id === playerId && (state.phase === 'preRoll' || state.phase === 'postRoll');
+  if (!inDebt && !onOwnTurn) {
+    return { ok: false, reason: 'Can only mortgage on your turn or while settling debt' };
+  }
+  const player = findPlayer(state, playerId);
+  if (!player || player.bankrupt) {
+    return { ok: false, reason: 'Player is not active' };
+  }
+  const tile = getTile(tileIndex);
+  const prop = state.properties[tileIndex];
+  if (!prop || prop.ownerId !== playerId) {
+    return { ok: false, reason: 'You do not own this property' };
+  }
+  if (prop.mortgaged) {
+    return { ok: false, reason: 'Property is already mortgaged' };
+  }
+  if (tile.type === 'property' && tile.colorGroup) {
+    const groupTiles = getGroupTiles(tile.colorGroup);
+    if (groupTiles.some((t) => (state.properties[t.index]?.level ?? 0) > 0)) {
+      return { ok: false, reason: 'Sell all upgrades in this district before mortgaging' };
+    }
+  }
+  return { ok: true };
+}
+
+export function canUnmortgage(
+  state: GameState,
+  playerId: string,
+  tileIndex: number,
+): { ok: boolean; reason?: string } {
+  if (state.status !== 'playing') {
+    return { ok: false, reason: 'Game is not in progress' };
+  }
+  const current = getCurrentPlayer(state);
+  if (!current || current.id !== playerId) {
+    return { ok: false, reason: 'Only the active player can unmortgage' };
+  }
+  if (state.phase !== 'preRoll' && state.phase !== 'postRoll') {
+    return { ok: false, reason: 'Cannot unmortgage during this phase' };
+  }
+  const player = findPlayer(state, playerId);
+  if (!player || player.bankrupt) {
+    return { ok: false, reason: 'Player is not active' };
+  }
+  const tile = getTile(tileIndex);
+  const prop = state.properties[tileIndex];
+  if (!prop || prop.ownerId !== playerId) {
+    return { ok: false, reason: 'You do not own this property' };
+  }
+  if (!prop.mortgaged) {
+    return { ok: false, reason: 'Property is not mortgaged' };
+  }
+  const mortgageValue = tile.mortgageValue ?? Math.floor((tile.price ?? 0) / 2);
+  const cost = Math.ceil(mortgageValue * 1.1);
+  if (player.cash < cost) {
+    return { ok: false, reason: `Need ₪${cost} to unmortgage` };
+  }
+  return { ok: true };
+}
+
+export function calculateRent(
+  state: GameState,
+  tileIndex: number,
+  diceTotal: number,
+  rentMultiplier?: number,
+): number {
+  const prop = state.properties[tileIndex];
+  if (!prop || !prop.ownerId || prop.mortgaged) return 0;
+
+  const tile = getTile(tileIndex);
+
+  if (tile.type === 'property') {
+    const rentTable = tile.rent!;
+    const base =
+      prop.level === 0 && tile.colorGroup && ownsFullGroup(state, prop.ownerId, tile.colorGroup)
+        ? rentTable[0] * 2
+        : rentTable[prop.level];
+    return base * (rentMultiplier ?? 1);
+  }
+
+  if (tile.type === 'hub') {
+    const ownedHubs = BOARD_TILES.filter(
+      (t) => t.type === 'hub' && state.properties[t.index]?.ownerId === prop.ownerId,
+    ).length;
+    const base = 25 * 2 ** (ownedHubs - 1);
+    return base * (rentMultiplier ?? 1);
+  }
+
+  const ownedUtilities = BOARD_TILES.filter(
+    (t) => t.type === 'utility' && state.properties[t.index]?.ownerId === prop.ownerId,
+  ).length;
+  const mult = rentMultiplier ?? (ownedUtilities >= 2 ? 10 : 4);
+  return mult * diceTotal;
+}
+
+function shuffle<T>(items: T[]): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function advanceToNextPlayer(state: GameState): void {
+  const total = state.turnOrder.length;
+  let nextIdx = state.currentTurnIndex;
+  for (let offset = 1; offset <= total; offset++) {
+    const idx = (state.currentTurnIndex + offset) % total;
+    const candidate = findPlayer(state, state.turnOrder[idx]!);
+    if (candidate && !candidate.bankrupt) {
+      nextIdx = idx;
+      break;
+    }
+  }
+  state.currentTurnIndex = nextIdx;
+  state.turnNumber += 1;
+  state.phase = 'preRoll';
+}
+
+function sendToJail(
+  state: GameState,
+  player: PlayerState,
+  events: GameEvent[],
+  reason: string,
+): void {
+  player.position = JAIL_TILE_INDEX;
+  player.inJail = true;
+  player.jailTurns = 0;
+  player.doublesCount = 0;
+  state.phase = 'postRoll';
+  events.push({
+    type: 'jailed',
+    playerId: player.id,
+    tileIndex: JAIL_TILE_INDEX,
+    message: `${player.name} was sent to Misrad HaBriut (${reason})!`,
+  });
+  pushLog(state, `${player.name} sent to Misrad HaBriut (${reason})!`, 'danger');
+}
+
+function chargePlayer(
+  state: GameState,
+  player: PlayerState,
+  amount: number,
+  creditorId: string | null,
+  reason: string,
+  events: GameEvent[],
+  addToPotIfBank = false,
+): boolean {
+  if (amount <= 0) return true;
+
+  if (player.cash >= amount) {
+    player.cash -= amount;
+    if (creditorId) {
+      const creditor = findPlayer(state, creditorId);
+      if (creditor && !creditor.bankrupt) {
+        creditor.cash += amount;
+      }
+      events.push({
+        type: 'rentPaid',
+        playerId: player.id,
+        targetPlayerId: creditorId,
+        tileIndex: player.position,
+        amount,
+        message: `${player.name} paid ₪${amount} to ${creditor?.name ?? 'owner'}`,
+      });
+      pushLog(
+        state,
+        `${player.name} paid ₪${amount} to ${creditor?.name ?? 'owner'} (${reason})`,
+        'money',
+      );
+    } else {
+      if (addToPotIfBank && state.settings.freeParkingPot) {
+        state.freeParkingPot += amount;
+      }
+      pushLog(state, `${player.name} paid ₪${amount} (${reason})`, 'money');
+    }
+    return true;
+  }
+
+  state.debt = {
+    playerId: player.id,
+    amountOwed: amount,
+    creditorId,
+    reason,
+  };
+  state.phase = 'debt';
+  pushLog(state, `${player.name} owes ₪${amount} (${reason}) and must raise funds!`, 'danger');
+  return false;
+}
+
+export function trySettleDebt(state: GameState, events: GameEvent[]): boolean {
+  if (state.phase !== 'debt' || !state.debt) return false;
+
+  const debtor = findPlayer(state, state.debt.playerId);
+  if (!debtor || debtor.bankrupt || debtor.cash < state.debt.amountOwed) {
+    return false;
+  }
+
+  const { amountOwed, creditorId, reason } = state.debt;
+  debtor.cash -= amountOwed;
+
+  if (creditorId) {
+    const creditor = findPlayer(state, creditorId);
+    if (creditor && !creditor.bankrupt) {
+      creditor.cash += amountOwed;
+    }
+    events.push({
+      type: 'rentPaid',
+      playerId: debtor.id,
+      targetPlayerId: creditorId,
+      tileIndex: debtor.position,
+      amount: amountOwed,
+      message: `${debtor.name} settled ₪${amountOwed} debt to ${creditor?.name ?? 'creditor'}`,
+    });
+    pushLog(
+      state,
+      `${debtor.name} settled ₪${amountOwed} debt to ${creditor?.name ?? 'creditor'}`,
+      'money',
+    );
+  } else {
+    if (state.settings.freeParkingPot && reason.toLowerCase().includes('tax')) {
+      state.freeParkingPot += amountOwed;
+    }
+    pushLog(state, `${debtor.name} settled ₪${amountOwed} (${reason})`, 'money');
+  }
+
+  state.debt = null;
+  state.phase = 'postRoll';
+  return true;
+}
+
+function awardPassGo(state: GameState, player: PlayerState, landedExactGo: boolean): void {
+  const bonus = landedExactGo && state.settings.doubleGoBonus ? PASS_GO_BONUS * 2 : PASS_GO_BONUS;
+  player.cash += bonus;
+  pushLog(
+    state,
+    `${player.name} ${landedExactGo ? 'landed on' : 'passed'} Tahana Merkazit (GO) and collected ₪${bonus}!`,
+    'money',
+  );
+}
+
+function movePlayerBySteps(
+  state: GameState,
+  player: PlayerState,
+  steps: number,
+  events: GameEvent[],
+  allowPassGo = true,
+): void {
+  const fromTile = player.position;
+  const rawNext = fromTile + steps;
+  const toTile = ((rawNext % BOARD_SIZE) + BOARD_SIZE) % BOARD_SIZE;
+
+  if (allowPassGo && steps > 0 && rawNext >= BOARD_SIZE) {
+    awardPassGo(state, player, toTile === 0);
+  }
+
+  player.position = toTile;
+  events.push({
+    type: 'playerMoved',
+    playerId: player.id,
+    fromTile,
+    toTile,
+  });
+}
+
+function movePlayerToTile(
+  state: GameState,
+  player: PlayerState,
+  targetIndex: number,
+  events: GameEvent[],
+  passGo = true,
+): void {
+  const fromTile = player.position;
+  const toTile = ((targetIndex % BOARD_SIZE) + BOARD_SIZE) % BOARD_SIZE;
+  if (passGo && toTile <= fromTile && toTile !== fromTile) {
+    awardPassGo(state, player, toTile === 0);
+  }
+  player.position = toTile;
+  events.push({
+    type: 'playerMoved',
+    playerId: player.id,
+    fromTile,
+    toTile,
+  });
+}
+
+function resolveCard(
+  state: GameState,
+  player: PlayerState,
+  card: GameCard,
+  diceTotal: number,
+  events: GameEvent[],
+): void {
+  state.lastCard = {
+    card,
+    playerId: player.id,
+    drawnAt: Date.now(),
+  };
+  events.push({
+    type: 'cardDrawn',
+    playerId: player.id,
+    tileIndex: player.position,
+    message: `${card.title}: ${card.description}`,
+  });
+  pushLog(state, `${player.name} drew "${card.title}" — ${card.description}`, 'card');
+
+  const effect = card.effect;
+  switch (effect.kind) {
+    case 'money': {
+      if (effect.amount >= 0) {
+        player.cash += effect.amount;
+        state.phase = 'postRoll';
+      } else {
+        const paid = chargePlayer(
+          state,
+          player,
+          Math.abs(effect.amount),
+          null,
+          card.title,
+          events,
+          false,
+        );
+        if (paid) state.phase = 'postRoll';
+      }
+      return;
+    }
+    case 'moveTo': {
+      movePlayerToTile(state, player, effect.tileIndex, events, effect.passGo ?? true);
+      resolveLandedTile(state, player, diceTotal, events);
+      return;
+    }
+    case 'moveRelative': {
+      movePlayerBySteps(state, player, effect.delta, events, effect.delta > 0);
+      resolveLandedTile(state, player, diceTotal, events);
+      return;
+    }
+    case 'nearest': {
+      let targetIndex = player.position;
+      for (let step = 1; step <= BOARD_SIZE; step++) {
+        const idx = (player.position + step) % BOARD_SIZE;
+        if (getTile(idx).type === effect.targetType) {
+          targetIndex = idx;
+          break;
+        }
+      }
+      movePlayerToTile(state, player, targetIndex, events, true);
+      resolveLandedTile(state, player, diceTotal, events, effect.rentMultiplier);
+      return;
+    }
+    case 'goToJail': {
+      sendToJail(state, player, events, card.title);
+      return;
+    }
+    case 'getOutOfJailFree': {
+      player.getOutOfJailCards += 1;
+      state.phase = 'postRoll';
+      return;
+    }
+    case 'repairs': {
+      let totalRepair = 0;
+      for (const prop of Object.values(state.properties)) {
+        if (prop.ownerId !== player.id || prop.level <= 0) continue;
+        if (prop.level === 5) {
+          totalRepair += effect.perFlagship;
+        } else {
+          totalRepair += prop.level * effect.perStand;
+        }
+      }
+      if (totalRepair === 0) {
+        state.phase = 'postRoll';
+      } else {
+        const paid = chargePlayer(state, player, totalRepair, null, card.title, events, false);
+        if (paid) state.phase = 'postRoll';
+      }
+      return;
+    }
+    case 'payEachPlayer': {
+      const others = state.players.filter((p) => !p.bankrupt && p.id !== player.id);
+      const total = effect.amount * others.length;
+      if (player.cash >= total) {
+        player.cash -= total;
+        for (const other of others) {
+          other.cash += effect.amount;
+        }
+        pushLog(
+          state,
+          `${player.name} paid ₪${effect.amount} to each chef (₪${total} total)`,
+          'money',
+        );
+        state.phase = 'postRoll';
+      } else {
+        const paid = chargePlayer(state, player, total, null, card.title, events, false);
+        if (paid) state.phase = 'postRoll';
+      }
+      return;
+    }
+    case 'collectFromEachPlayer': {
+      const others = state.players.filter((p) => !p.bankrupt && p.id !== player.id);
+      let collected = 0;
+      for (const other of others) {
+        const payment = Math.min(other.cash, effect.amount);
+        other.cash -= payment;
+        collected += payment;
+      }
+      player.cash += collected;
+      pushLog(state, `${player.name} collected ₪${collected} from fellow chefs`, 'money');
+      state.phase = 'postRoll';
+      break;
+    }
+  }
+}
+
+function resolveLandedTile(
+  state: GameState,
+  player: PlayerState,
+  diceTotal: number,
+  events: GameEvent[],
+  rentMultiplier?: number,
+  forcedCard?: GameCard,
+): void {
+  const tile = getTile(player.position);
+  switch (tile.type) {
+    case 'go':
+    case 'jail': {
+      state.phase = 'postRoll';
+      return;
+    }
+    case 'goToJail': {
+      sendToJail(state, player, events, 'Landed on Failed Health Audit');
+      return;
+    }
+    case 'freeParking': {
+      if (state.settings.freeParkingPot && state.freeParkingPot > 0) {
+        const pot = state.freeParkingPot;
+        player.cash += pot;
+        state.freeParkingPot = 0;
+        events.push({
+          type: 'toast',
+          playerId: player.id,
+          tileIndex: tile.index,
+          amount: pot,
+          message: `${player.name} scooped ₪${pot} from the Free Amba & Chips Pot!`,
+        });
+        pushLog(state, `${player.name} scooped ₪${pot} from the Free Amba & Chips Pot!`, 'money');
+      }
+      state.phase = 'postRoll';
+      return;
+    }
+    case 'tax': {
+      const amount = tile.taxAmount ?? 100;
+      const paid = chargePlayer(state, player, amount, null, tile.name, events, true);
+      if (paid) state.phase = 'postRoll';
+      return;
+    }
+    case 'chance': {
+      const card =
+        forcedCard && forcedCard.deck === 'chance'
+          ? forcedCard
+          : CHANCE_CARDS[Math.floor(Math.random() * CHANCE_CARDS.length)]!;
+      resolveCard(state, player, card, diceTotal, events);
+      return;
+    }
+    case 'community': {
+      const card =
+        forcedCard && forcedCard.deck === 'community'
+          ? forcedCard
+          : COMMUNITY_CARDS[Math.floor(Math.random() * COMMUNITY_CARDS.length)]!;
+      resolveCard(state, player, card, diceTotal, events);
+      return;
+    }
+    case 'property':
+    case 'hub':
+    case 'utility': {
+      const prop = state.properties[tile.index];
+      if (prop.ownerId === null) {
+        state.pendingTileIndex = tile.index;
+        state.phase = 'awaitingBuyDecision';
+        return;
+      }
+      if (prop.ownerId === player.id || prop.mortgaged) {
+        state.phase = 'postRoll';
+        return;
+      }
+      const rent = calculateRent(state, tile.index, diceTotal, rentMultiplier);
+      const paid = chargePlayer(state, player, rent, prop.ownerId, `Rent for ${tile.name}`, events);
+      if (paid) state.phase = 'postRoll';
+      break;
+    }
+  }
+}
+
+function finalizeAuction(state: GameState, events: GameEvent[]): void {
+  const auction = state.auction!;
+  const tile = getTile(auction.tileIndex);
+  if (auction.highestBidderId && auction.highestBid > 0) {
+    const winner = findPlayer(state, auction.highestBidderId);
+    const prop = state.properties[auction.tileIndex];
+    if (winner && !winner.bankrupt && prop && winner.cash >= auction.highestBid) {
+      winner.cash -= auction.highestBid;
+      prop.ownerId = winner.id;
+      events.push({
+        type: 'auctionWon',
+        playerId: winner.id,
+        tileIndex: auction.tileIndex,
+        amount: auction.highestBid,
+        message: `${winner.name} won ${tile.name} at auction for ₪${auction.highestBid}!`,
+      });
+      pushLog(
+        state,
+        `${winner.name} won ${tile.name} at auction for ₪${auction.highestBid}!`,
+        'money',
+      );
+    }
+  } else {
+    events.push({
+      type: 'toast',
+      tileIndex: auction.tileIndex,
+      message: `No bids for ${tile.name} — remains unowned.`,
+    });
+    pushLog(state, `No bids for ${tile.name}; it remains unowned.`, 'info');
+  }
+
+  state.auction = null;
+  state.pendingTileIndex = null;
+  state.phase = 'postRoll';
+}
+
+export function startGame(state: GameState, requesterId: string): EngineResult {
+  if (state.status !== 'lobby') {
+    return errorResult(state, 'Game has already started');
+  }
+  if (state.hostId !== requesterId) {
+    return errorResult(state, 'Only the host can start the game');
+  }
+  if (state.players.length < MIN_PLAYERS) {
+    return errorResult(state, `Need at least ${MIN_PLAYERS} players to start`);
+  }
+  if (state.players.length > MAX_PLAYERS) {
+    return errorResult(state, `Maximum ${MAX_PLAYERS} players allowed`);
+  }
+
+  const next = cloneState(state);
+  for (const player of next.players) {
+    player.cash = next.settings.startingCash;
+    player.position = 0;
+    player.inJail = false;
+    player.jailTurns = 0;
+    player.getOutOfJailCards = 0;
+    player.bankrupt = false;
+    player.doublesCount = 0;
+  }
+
+  next.turnOrder = shuffle(next.players.map((p) => p.id));
+  next.currentTurnIndex = 0;
+  next.turnNumber = 1;
+  next.status = 'playing';
+  next.phase = 'preRoll';
+  next.lastDice = null;
+  next.pendingTileIndex = null;
+  next.auction = null;
+  next.activeTrade = null;
+  next.lastCard = null;
+  next.debt = null;
+  next.freeParkingPot = 0;
+  next.winnerId = null;
+
+  const firstPlayer = getCurrentPlayer(next);
+  pushLog(
+    next,
+    `The kitchen is open! ${next.players.length} chefs compete. ${firstPlayer?.name ?? ''} goes first!`,
+    'info',
+  );
+
+  return {
+    state: next,
+    events: [
+      {
+        type: 'toast',
+        playerId: firstPlayer?.id,
+        message: `Game started! ${firstPlayer?.name ?? 'First player'} rolls first.`,
+      },
+    ],
+  };
+}
+
+export function rollDice(
+  state: GameState,
+  playerId: string,
+  forcedDice?: [number, number],
+  forcedCard?: GameCard,
+): EngineResult {
+  if (state.status !== 'playing') {
+    return errorResult(state, 'Game is not in progress');
+  }
+  const current = getCurrentPlayer(state);
+  if (!current || current.id !== playerId) {
+    return errorResult(state, 'It is not your turn');
+  }
+  if (state.phase !== 'preRoll') {
+    return errorResult(state, 'Cannot roll dice in the current phase');
+  }
+
+  const next = cloneState(state);
+  const player = findPlayer(next, playerId)!;
+  const events: GameEvent[] = [];
+
+  const die1 = forcedDice ? forcedDice[0] : Math.floor(Math.random() * 6) + 1;
+  const die2 = forcedDice ? forcedDice[1] : Math.floor(Math.random() * 6) + 1;
+  const total = die1 + die2;
+  const isDoubles = die1 === die2;
+
+  next.lastDice = {
+    die1,
+    die2,
+    total,
+    isDoubles,
+    rolledAt: Date.now(),
+  };
+
+  events.push({
+    type: 'diceRolled',
+    playerId,
+    dice: [die1, die2],
+    amount: total,
+  });
+
+  if (player.inJail) {
+    if (isDoubles) {
+      player.inJail = false;
+      player.jailTurns = 0;
+      player.doublesCount = 0;
+      pushLog(
+        next,
+        `${player.name} rolled doubles (${die1}+${die2}) and escaped Misrad HaBriut!`,
+        'info',
+      );
+      movePlayerBySteps(next, player, total, events, true);
+      resolveLandedTile(next, player, total, events, undefined, forcedCard);
+      return { state: next, events };
+    }
+
+    player.jailTurns += 1;
+    if (player.jailTurns >= MAX_JAIL_TURNS) {
+      player.inJail = false;
+      player.jailTurns = 0;
+      player.doublesCount = 0;
+      const paid = chargePlayer(
+        next,
+        player,
+        JAIL_BAIL,
+        null,
+        'Mandatory Misrad HaBriut bail',
+        events,
+        false,
+      );
+      if (!paid) {
+        return { state: next, events };
+      }
+      pushLog(
+        next,
+        `${player.name} paid ₪${JAIL_BAIL} bail on 3rd turn and moved ${total}`,
+        'info',
+      );
+      movePlayerBySteps(next, player, total, events, true);
+      resolveLandedTile(next, player, total, events, undefined, forcedCard);
+      return { state: next, events };
+    }
+
+    next.phase = 'postRoll';
+    pushLog(
+      next,
+      `${player.name} rolled ${die1}+${die2} and remains in Misrad HaBriut (turn ${player.jailTurns}/${MAX_JAIL_TURNS})`,
+      'info',
+    );
+    return { state: next, events };
+  }
+
+  if (isDoubles) {
+    player.doublesCount += 1;
+    if (player.doublesCount >= 3) {
+      sendToJail(next, player, events, '3 consecutive doubles');
+      return { state: next, events };
+    }
+  } else {
+    player.doublesCount = 0;
+  }
+
+  pushLog(
+    next,
+    `${player.name} rolled ${die1} + ${die2} = ${total}${isDoubles ? ' (DOUBLES!)' : ''}`,
+    'info',
+  );
+  movePlayerBySteps(next, player, total, events, true);
+  resolveLandedTile(next, player, total, events, undefined, forcedCard);
+  return { state: next, events };
+}
+
+export function buyProperty(state: GameState, playerId: string): EngineResult {
+  if (state.status !== 'playing') {
+    return errorResult(state, 'Game is not in progress');
+  }
+  const current = getCurrentPlayer(state);
+  if (!current || current.id !== playerId) {
+    return errorResult(state, 'It is not your turn');
+  }
+  if (state.phase !== 'awaitingBuyDecision' || state.pendingTileIndex === null) {
+    return errorResult(state, 'No property awaiting purchase');
+  }
+
+  const tile = getTile(state.pendingTileIndex);
+  const price = tile.price ?? 0;
+  if (current.cash < price) {
+    return errorResult(state, `Insufficient funds (need ₪${price})`);
+  }
+
+  const next = cloneState(state);
+  const player = findPlayer(next, playerId)!;
+  const prop = next.properties[state.pendingTileIndex];
+  if (!prop || prop.ownerId !== null) {
+    return errorResult(state, 'Property is not available');
+  }
+
+  player.cash -= price;
+  prop.ownerId = playerId;
+  next.pendingTileIndex = null;
+  next.phase = 'postRoll';
+
+  pushLog(next, `${player.name} bought ${tile.name} for ₪${price}!`, 'money');
+  return {
+    state: next,
+    events: [
+      {
+        type: 'propertyBought',
+        playerId,
+        tileIndex: tile.index,
+        amount: price,
+        message: `${player.name} bought ${tile.name} for ₪${price}`,
+      },
+    ],
+  };
+}
+
+export function declineProperty(
+  state: GameState,
+  playerId: string,
+  now = Date.now(),
+): EngineResult {
+  if (state.status !== 'playing') {
+    return errorResult(state, 'Game is not in progress');
+  }
+  const current = getCurrentPlayer(state);
+  if (!current || current.id !== playerId) {
+    return errorResult(state, 'It is not your turn');
+  }
+  if (state.phase !== 'awaitingBuyDecision' || state.pendingTileIndex === null) {
+    return errorResult(state, 'No property awaiting decision');
+  }
+
+  const next = cloneState(state);
+  const tile = getTile(state.pendingTileIndex);
+  next.auction = {
+    tileIndex: state.pendingTileIndex,
+    highestBid: 0,
+    highestBidderId: null,
+    passedPlayerIds: [],
+    endsAt: now + AUCTION_DURATION_MS,
+  };
+  next.phase = 'auction';
+
+  pushLog(next, `${current.name} declined ${tile.name} — Auction started!`, 'info');
+  return {
+    state: next,
+    events: [
+      {
+        type: 'auctionStarted',
+        playerId,
+        tileIndex: tile.index,
+        message: `Auction started for ${tile.name}!`,
+      },
+    ],
+  };
+}
+
+export function placeBid(
+  state: GameState,
+  playerId: string,
+  amount: number,
+  now = Date.now(),
+): EngineResult {
+  if (state.status !== 'playing' || state.phase !== 'auction' || !state.auction) {
+    return errorResult(state, 'No active auction');
+  }
+  const bidder = findPlayer(state, playerId);
+  if (!bidder || bidder.bankrupt) {
+    return errorResult(state, 'Player cannot bid');
+  }
+  if (state.auction.passedPlayerIds.includes(playerId)) {
+    return errorResult(state, 'You have already passed in this auction');
+  }
+  if (!Number.isFinite(amount) || Math.floor(amount) !== amount || amount <= 0) {
+    return errorResult(state, 'Bid must be a positive whole Shekel amount');
+  }
+  if (amount <= state.auction.highestBid) {
+    return errorResult(state, `Bid must exceed ₪${state.auction.highestBid}`);
+  }
+  if (amount > bidder.cash) {
+    return errorResult(state, 'Bid exceeds your available cash');
+  }
+
+  const next = cloneState(state);
+  const auction = next.auction!;
+  auction.highestBid = amount;
+  auction.highestBidderId = playerId;
+  auction.endsAt = Math.max(auction.endsAt, now + AUCTION_EXTEND_MS);
+
+  const events: GameEvent[] = [
+    {
+      type: 'auctionBid',
+      playerId,
+      tileIndex: auction.tileIndex,
+      amount,
+      message: `${bidder.name} bid ₪${amount}`,
+    },
+  ];
+  pushLog(next, `${bidder.name} bid ₪${amount} on ${getTile(auction.tileIndex).name}`, 'money');
+
+  const nonPassed = next.players.filter(
+    (p) => !p.bankrupt && !auction.passedPlayerIds.includes(p.id),
+  );
+  if (nonPassed.length <= 1) {
+    finalizeAuction(next, events);
+  }
+
+  return { state: next, events };
+}
+
+export function passAuction(state: GameState, playerId: string, _now = Date.now()): EngineResult {
+  if (state.status !== 'playing' || state.phase !== 'auction' || !state.auction) {
+    return errorResult(state, 'No active auction');
+  }
+  const player = findPlayer(state, playerId);
+  if (!player || player.bankrupt) {
+    return errorResult(state, 'Player cannot pass');
+  }
+  if (state.auction.highestBidderId === playerId) {
+    return errorResult(state, 'Highest bidder cannot pass');
+  }
+
+  const next = cloneState(state);
+  const auction = next.auction!;
+  if (!auction.passedPlayerIds.includes(playerId)) {
+    auction.passedPlayerIds.push(playerId);
+  }
+
+  const events: GameEvent[] = [];
+  const nonPassed = next.players.filter(
+    (p) => !p.bankrupt && !auction.passedPlayerIds.includes(p.id),
+  );
+  if ((auction.highestBidderId !== null && nonPassed.length <= 1) || nonPassed.length === 0) {
+    finalizeAuction(next, events);
+  }
+
+  return { state: next, events };
+}
+
+export function resolveExpiredAuction(state: GameState, now = Date.now()): EngineResult {
+  if (state.status !== 'playing' || state.phase !== 'auction' || !state.auction) {
+    return errorResult(state, 'No active auction');
+  }
+  if (now < state.auction.endsAt) {
+    return errorResult(state, 'Auction has not expired yet');
+  }
+
+  const next = cloneState(state);
+  const events: GameEvent[] = [];
+  finalizeAuction(next, events);
+  return { state: next, events };
+}
+
+export function endTurn(state: GameState, playerId: string): EngineResult {
+  if (state.status !== 'playing') {
+    return errorResult(state, 'Game is not in progress');
+  }
+  const current = getCurrentPlayer(state);
+  if (!current || current.id !== playerId) {
+    return errorResult(state, 'It is not your turn');
+  }
+  if (state.phase !== 'postRoll') {
+    return errorResult(state, 'Cannot end turn in the current phase');
+  }
+
+  const next = cloneState(state);
+  const player = findPlayer(next, playerId)!;
+
+  if (next.lastDice?.isDoubles && !player.inJail && player.doublesCount > 0) {
+    next.phase = 'preRoll';
+    pushLog(next, `${player.name} rolled doubles and gets another roll!`, 'info');
+    return {
+      state: next,
+      events: [
+        {
+          type: 'toast',
+          playerId,
+          message: `${player.name} gets a bonus doubles roll!`,
+        },
+      ],
+    };
+  }
+
+  player.doublesCount = 0;
+  advanceToNextPlayer(next);
+  const nextPlayer = getCurrentPlayer(next);
+  pushLog(next, `Turn ${next.turnNumber}: ${nextPlayer?.name ?? 'Next chef'}'s turn.`, 'info');
+
+  return {
+    state: next,
+    events: [],
+  };
+}
+
+export function buildUpgrade(state: GameState, playerId: string, tileIndex: number): EngineResult {
+  const check = canBuildUpgrade(state, playerId, tileIndex);
+  if (!check.ok) {
+    return errorResult(state, check.reason ?? 'Cannot build upgrade');
+  }
+
+  const next = cloneState(state);
+  const player = findPlayer(next, playerId)!;
+  const tile = getTile(tileIndex);
+  const prop = next.properties[tileIndex];
+  const cost = tile.houseCost!;
+
+  player.cash -= cost;
+  prop.level += 1;
+
+  const label = prop.level === 5 ? 'Shipudiya Palace' : `Pita Basta #${prop.level}`;
+  pushLog(next, `${player.name} built ${label} on ${tile.name} for ₪${cost}`, 'money');
+
+  return {
+    state: next,
+    events: [
+      {
+        type: 'upgraded',
+        playerId,
+        tileIndex,
+        amount: cost,
+        message: `${player.name} built ${label} on ${tile.name}!`,
+      },
+    ],
+  };
+}
+
+export function sellUpgrade(state: GameState, playerId: string, tileIndex: number): EngineResult {
+  const check = canSellUpgrade(state, playerId, tileIndex);
+  if (!check.ok) {
+    return errorResult(state, check.reason ?? 'Cannot sell upgrade');
+  }
+
+  const next = cloneState(state);
+  const player = findPlayer(next, playerId)!;
+  const tile = getTile(tileIndex);
+  const prop = next.properties[tileIndex];
+  const refund = Math.floor(tile.houseCost! / 2);
+
+  prop.level -= 1;
+  player.cash += refund;
+
+  const events: GameEvent[] = [];
+  pushLog(next, `${player.name} sold an upgrade on ${tile.name} for ₪${refund}`, 'money');
+  trySettleDebt(next, events);
+
+  return { state: next, events };
+}
+
+export function mortgageProperty(
+  state: GameState,
+  playerId: string,
+  tileIndex: number,
+): EngineResult {
+  const check = canMortgage(state, playerId, tileIndex);
+  if (!check.ok) {
+    return errorResult(state, check.reason ?? 'Cannot mortgage property');
+  }
+
+  const next = cloneState(state);
+  const player = findPlayer(next, playerId)!;
+  const tile = getTile(tileIndex);
+  const prop = next.properties[tileIndex];
+  const payout = tile.mortgageValue ?? Math.floor((tile.price ?? 0) / 2);
+
+  prop.mortgaged = true;
+  player.cash += payout;
+
+  const events: GameEvent[] = [];
+  pushLog(next, `${player.name} mortgaged ${tile.name} for ₪${payout}`, 'money');
+  trySettleDebt(next, events);
+
+  return { state: next, events };
+}
+
+export function unmortgageProperty(
+  state: GameState,
+  playerId: string,
+  tileIndex: number,
+): EngineResult {
+  const check = canUnmortgage(state, playerId, tileIndex);
+  if (!check.ok) {
+    return errorResult(state, check.reason ?? 'Cannot unmortgage property');
+  }
+
+  const next = cloneState(state);
+  const player = findPlayer(next, playerId)!;
+  const tile = getTile(tileIndex);
+  const prop = next.properties[tileIndex];
+  const mortgageValue = tile.mortgageValue ?? Math.floor((tile.price ?? 0) / 2);
+  const cost = Math.ceil(mortgageValue * 1.1);
+
+  player.cash -= cost;
+  prop.mortgaged = false;
+
+  pushLog(next, `${player.name} unmortgaged ${tile.name} for ₪${cost}`, 'money');
+  return {
+    state: next,
+    events: [
+      {
+        type: 'toast',
+        playerId,
+        tileIndex,
+        amount: cost,
+        message: `${player.name} unmortgaged ${tile.name}`,
+      },
+    ],
+  };
+}
+
+export function payBail(state: GameState, playerId: string): EngineResult {
+  if (state.status !== 'playing') {
+    return errorResult(state, 'Game is not in progress');
+  }
+  const current = getCurrentPlayer(state);
+  if (!current || current.id !== playerId) {
+    return errorResult(state, 'It is not your turn');
+  }
+  if (state.phase !== 'preRoll') {
+    return errorResult(state, 'Can only pay bail before rolling');
+  }
+  if (!current.inJail) {
+    return errorResult(state, 'You are not in Misrad HaBriut');
+  }
+  if (current.cash < JAIL_BAIL) {
+    return errorResult(state, `Need ₪${JAIL_BAIL} to pay bail`);
+  }
+
+  const next = cloneState(state);
+  const player = findPlayer(next, playerId)!;
+  player.cash -= JAIL_BAIL;
+  player.inJail = false;
+  player.jailTurns = 0;
+
+  pushLog(next, `${player.name} paid ₪${JAIL_BAIL} bail and passed audit!`, 'money');
+  return {
+    state: next,
+    events: [
+      {
+        type: 'toast',
+        playerId,
+        amount: JAIL_BAIL,
+        message: `${player.name} paid ₪${JAIL_BAIL} bail!`,
+      },
+    ],
+  };
+}
+
+export function useJailCard(state: GameState, playerId: string): EngineResult {
+  if (state.status !== 'playing') {
+    return errorResult(state, 'Game is not in progress');
+  }
+  const current = getCurrentPlayer(state);
+  if (!current || current.id !== playerId) {
+    return errorResult(state, 'It is not your turn');
+  }
+  if (state.phase !== 'preRoll') {
+    return errorResult(state, 'Can only use Clean Audit Pass before rolling');
+  }
+  if (!current.inJail) {
+    return errorResult(state, 'You are not in Misrad HaBriut');
+  }
+  if (current.getOutOfJailCards <= 0) {
+    return errorResult(state, 'You have no Clean Audit Passes');
+  }
+
+  const next = cloneState(state);
+  const player = findPlayer(next, playerId)!;
+  player.getOutOfJailCards -= 1;
+  player.inJail = false;
+  player.jailTurns = 0;
+
+  pushLog(next, `${player.name} used a Clean Audit Pass to leave Misrad HaBriut!`, 'card');
+  return {
+    state: next,
+    events: [
+      {
+        type: 'toast',
+        playerId,
+        message: `${player.name} used a Clean Audit Pass!`,
+      },
+    ],
+  };
+}
+
+function validateTradeProperties(
+  state: GameState,
+  ownerId: string,
+  tileIndices: number[],
+): string | null {
+  const unique = new Set(tileIndices);
+  if (unique.size !== tileIndices.length) {
+    return 'Duplicate properties in trade offer';
+  }
+  for (const idx of tileIndices) {
+    const prop = state.properties[idx];
+    if (!prop || prop.ownerId !== ownerId) {
+      return 'Player does not own all offered/requested properties';
+    }
+    const tile = getTile(idx);
+    if (tile.type === 'property' && tile.colorGroup) {
+      const groupTiles = getGroupTiles(tile.colorGroup);
+      if (groupTiles.some((t) => (state.properties[t.index]?.level ?? 0) > 0)) {
+        return `Sell all upgrades in ${tile.colorGroup} district before trading ${tile.name}`;
+      }
+    }
+  }
+  return null;
+}
+
+export function proposeTrade(
+  state: GameState,
+  fromPlayerId: string,
+  offer: Omit<TradeOffer, 'id' | 'fromPlayerId' | 'createdAt'>,
+): EngineResult {
+  if (state.status !== 'playing') {
+    return errorResult(state, 'Game is not in progress');
+  }
+  if (state.activeTrade) {
+    return errorResult(state, 'A trade offer is already active');
+  }
+  const fromPlayer = findPlayer(state, fromPlayerId);
+  const toPlayer = findPlayer(state, offer.toPlayerId);
+  if (!fromPlayer || fromPlayer.bankrupt) {
+    return errorResult(state, 'Invalid trade sender');
+  }
+  if (!toPlayer || toPlayer.bankrupt || toPlayer.id === fromPlayerId) {
+    return errorResult(state, 'Invalid trade recipient');
+  }
+  if (
+    offer.offeredCash < 0 ||
+    offer.requestedCash < 0 ||
+    offer.offeredJailCards < 0 ||
+    offer.requestedJailCards < 0
+  ) {
+    return errorResult(state, 'Trade amounts cannot be negative');
+  }
+  if (offer.offeredCash > fromPlayer.cash) {
+    return errorResult(state, 'Offered cash exceeds your balance');
+  }
+  if (offer.requestedCash > toPlayer.cash) {
+    return errorResult(state, 'Requested cash exceeds recipient balance');
+  }
+  if (offer.offeredJailCards > fromPlayer.getOutOfJailCards) {
+    return errorResult(state, 'Not enough Clean Audit Passes to offer');
+  }
+  if (offer.requestedJailCards > toPlayer.getOutOfJailCards) {
+    return errorResult(state, 'Recipient does not have enough Clean Audit Passes');
+  }
+
+  const fromErr = validateTradeProperties(state, fromPlayerId, offer.offeredProperties);
+  if (fromErr) return errorResult(state, fromErr);
+  const toErr = validateTradeProperties(state, offer.toPlayerId, offer.requestedProperties);
+  if (toErr) return errorResult(state, toErr);
+
+  const next = cloneState(state);
+  next.activeTrade = {
+    ...offer,
+    id: `trade-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    fromPlayerId,
+    createdAt: Date.now(),
+  };
+
+  pushLog(next, `${fromPlayer.name} proposed a trade to ${toPlayer.name}`, 'trade');
+  return {
+    state: next,
+    events: [
+      {
+        type: 'tradeProposed',
+        playerId: fromPlayerId,
+        targetPlayerId: toPlayer.id,
+        message: `${fromPlayer.name} sent a trade offer to ${toPlayer.name}`,
+      },
+    ],
+  };
+}
+
+export function respondTrade(
+  state: GameState,
+  playerId: string,
+  tradeId: string,
+  accept: boolean,
+): EngineResult {
+  if (state.status !== 'playing' || !state.activeTrade) {
+    return errorResult(state, 'No active trade offer');
+  }
+  const trade = state.activeTrade;
+  if (trade.id !== tradeId) {
+    return errorResult(state, 'Trade ID mismatch');
+  }
+  if (trade.toPlayerId !== playerId) {
+    return errorResult(state, 'Only the trade recipient can respond');
+  }
+
+  const next = cloneState(state);
+  const fromPlayer = findPlayer(next, trade.fromPlayerId);
+  const toPlayer = findPlayer(next, trade.toPlayerId);
+  if (!fromPlayer || !toPlayer || fromPlayer.bankrupt || toPlayer.bankrupt) {
+    next.activeTrade = null;
+    return errorResult(next, 'Trade participants are no longer active');
+  }
+
+  if (!accept) {
+    next.activeTrade = null;
+    pushLog(next, `${toPlayer.name} declined ${fromPlayer.name}'s trade offer`, 'trade');
+    return { state: next, events: [] };
+  }
+
+  if (trade.offeredCash > fromPlayer.cash || trade.requestedCash > toPlayer.cash) {
+    return errorResult(state, 'One player no longer has enough cash for this trade');
+  }
+  if (
+    trade.offeredJailCards > fromPlayer.getOutOfJailCards ||
+    trade.requestedJailCards > toPlayer.getOutOfJailCards
+  ) {
+    return errorResult(state, 'Clean Audit Passes changed since offer');
+  }
+  const fromErr = validateTradeProperties(next, fromPlayer.id, trade.offeredProperties);
+  if (fromErr) return errorResult(state, fromErr);
+  const toErr = validateTradeProperties(next, toPlayer.id, trade.requestedProperties);
+  if (toErr) return errorResult(state, toErr);
+
+  fromPlayer.cash = fromPlayer.cash - trade.offeredCash + trade.requestedCash;
+  toPlayer.cash = toPlayer.cash - trade.requestedCash + trade.offeredCash;
+
+  fromPlayer.getOutOfJailCards =
+    fromPlayer.getOutOfJailCards - trade.offeredJailCards + trade.requestedJailCards;
+  toPlayer.getOutOfJailCards =
+    toPlayer.getOutOfJailCards - trade.requestedJailCards + trade.offeredJailCards;
+
+  for (const idx of trade.offeredProperties) {
+    next.properties[idx].ownerId = toPlayer.id;
+  }
+  for (const idx of trade.requestedProperties) {
+    next.properties[idx].ownerId = fromPlayer.id;
+  }
+
+  next.activeTrade = null;
+  const events: GameEvent[] = [
+    {
+      type: 'tradeCompleted',
+      playerId: fromPlayer.id,
+      targetPlayerId: toPlayer.id,
+      message: `${fromPlayer.name} and ${toPlayer.name} completed a trade!`,
+    },
+  ];
+  pushLog(next, `${fromPlayer.name} and ${toPlayer.name} completed a trade!`, 'trade');
+  trySettleDebt(next, events);
+
+  return { state: next, events };
+}
+
+export function cancelTrade(state: GameState, playerId: string, tradeId: string): EngineResult {
+  if (state.status !== 'playing' || !state.activeTrade) {
+    return errorResult(state, 'No active trade offer');
+  }
+  if (state.activeTrade.id !== tradeId) {
+    return errorResult(state, 'Trade ID mismatch');
+  }
+  if (state.activeTrade.fromPlayerId !== playerId) {
+    return errorResult(state, 'Only the trade proposer can cancel');
+  }
+
+  const next = cloneState(state);
+  const sender = findPlayer(next, playerId);
+  next.activeTrade = null;
+  pushLog(next, `${sender?.name ?? 'Player'} cancelled their trade offer`, 'trade');
+  return { state: next, events: [] };
+}
+
+export function declareBankruptcy(state: GameState, playerId: string): EngineResult {
+  if (state.status !== 'playing') {
+    return errorResult(state, 'Game is not in progress');
+  }
+  const target = findPlayer(state, playerId);
+  if (!target || target.bankrupt) {
+    return errorResult(state, 'Player is already bankrupt');
+  }
+  const current = getCurrentPlayer(state);
+  const inDebt = state.phase === 'debt' && state.debt?.playerId === playerId;
+  const onOwnTurn = current?.id === playerId && state.phase !== 'auction';
+  if (!inDebt && !onOwnTurn) {
+    return errorResult(state, 'Cannot declare bankruptcy right now');
+  }
+
+  const next = cloneState(state);
+  const player = findPlayer(next, playerId)!;
+  const creditorId = next.debt?.playerId === playerId ? next.debt.creditorId : null;
+  const creditor = creditorId ? findPlayer(next, creditorId) : undefined;
+
+  player.bankrupt = true;
+  player.doublesCount = 0;
+
+  if (creditor && !creditor.bankrupt) {
+    creditor.cash += Math.max(0, player.cash);
+    creditor.getOutOfJailCards += player.getOutOfJailCards;
+    player.cash = 0;
+    player.getOutOfJailCards = 0;
+    for (const prop of Object.values(next.properties)) {
+      if (prop.ownerId === playerId) {
+        prop.level = 0;
+        prop.ownerId = creditor.id;
+      }
+    }
+    pushLog(
+      next,
+      `${player.name} went bankrupt! All assets transferred to ${creditor.name}.`,
+      'danger',
+    );
+  } else {
+    player.cash = 0;
+    player.getOutOfJailCards = 0;
+    for (const prop of Object.values(next.properties)) {
+      if (prop.ownerId === playerId) {
+        prop.ownerId = null;
+        prop.level = 0;
+        prop.mortgaged = false;
+      }
+    }
+    pushLog(next, `${player.name} declared bankruptcy and left the kitchen!`, 'danger');
+  }
+
+  next.debt = null;
+  next.pendingTileIndex = null;
+  if (
+    next.activeTrade &&
+    (next.activeTrade.fromPlayerId === playerId || next.activeTrade.toPlayerId === playerId)
+  ) {
+    next.activeTrade = null;
+  }
+
+  const events: GameEvent[] = [
+    {
+      type: 'bankrupt',
+      playerId,
+      targetPlayerId: creditorId ?? undefined,
+      message: `${player.name} went bankrupt!`,
+    },
+  ];
+
+  const remaining = next.players.filter((p) => !p.bankrupt);
+  if (remaining.length === 1) {
+    const winner = remaining[0];
+    next.status = 'finished';
+    next.winnerId = winner.id;
+    next.phase = 'postRoll';
+    events.push({
+      type: 'gameWon',
+      playerId: winner.id,
+      message: `${winner.name} is the Ultimate Shawarma Empire Tycoon!`,
+    });
+    pushLog(next, `${winner.name} wins SHAWARMOLY!`, 'win');
+    return { state: next, events };
+  }
+
+  if (getCurrentPlayer(next)?.id === playerId) {
+    advanceToNextPlayer(next);
+  }
+
+  return { state: next, events };
+}
+
+function estimatePropertyTradeValue(
+  state: GameState,
+  tileIndex: number,
+  recipientId: string,
+): number {
+  const tile = getTile(tileIndex);
+  const prop = state.properties[tileIndex];
+  const base = prop?.mortgaged
+    ? (tile.mortgageValue ?? Math.floor((tile.price ?? 0) / 2))
+    : (tile.price ?? 0);
+
+  if (tile.type === 'property' && tile.colorGroup) {
+    const groupTiles = getGroupTiles(tile.colorGroup);
+    const ownedAfter = groupTiles.filter(
+      (t) => t.index === tileIndex || state.properties[t.index]?.ownerId === recipientId,
+    ).length;
+    if (ownedAfter === groupTiles.length) {
+      return Math.round(base * 1.35);
+    }
+  }
+  return base;
+}
+
+export function chooseBotAction(state: GameState, botId: string): ClientMessage | null {
+  if (state.status !== 'playing') return null;
+
+  const bot = findPlayer(state, botId);
+  if (!bot || bot.bankrupt) return null;
+
+  // 1. Respond to an incoming trade aimed at this bot
+  if (state.activeTrade && state.activeTrade.toPlayerId === botId) {
+    const trade = state.activeTrade;
+    let receivedValue = trade.offeredCash + trade.offeredJailCards * 50;
+    for (const idx of trade.offeredProperties) {
+      receivedValue += estimatePropertyTradeValue(state, idx, botId);
+    }
+
+    let givenValue = trade.requestedCash + trade.requestedJailCards * 50;
+    for (const idx of trade.requestedProperties) {
+      givenValue += estimatePropertyTradeValue(state, idx, trade.fromPlayerId);
+    }
+
+    const canAfford = bot.cash >= trade.requestedCash;
+    const accept = canAfford && receivedValue >= givenValue * 0.95;
+    return { type: 'respondTrade', tradeId: trade.id, accept };
+  }
+
+  // 2. Participate in live auction
+  if (state.phase === 'auction' && state.auction) {
+    const auction = state.auction;
+    if (auction.passedPlayerIds.includes(botId)) return null;
+    if (auction.highestBidderId === botId) return null;
+
+    const tile = getTile(auction.tileIndex);
+    const basePrice = tile.price ?? 100;
+    let willingness = Math.floor(basePrice * 0.85);
+    if (tile.type === 'property' && tile.colorGroup) {
+      const groupTiles = getGroupTiles(tile.colorGroup);
+      const othersOwned = groupTiles.filter(
+        (t) => t.index !== tile.index && state.properties[t.index]?.ownerId === botId,
+      ).length;
+      if (othersOwned === groupTiles.length - 1) {
+        willingness = Math.floor(basePrice * 1.15);
+      }
+    }
+
+    const maxBid = Math.min(bot.cash - 50, willingness);
+    const nextBid =
+      auction.highestBid === 0
+        ? Math.min(Math.max(10, Math.floor(basePrice * 0.35)), maxBid)
+        : auction.highestBid + 10;
+
+    if (nextBid > auction.highestBid && nextBid <= maxBid && nextBid <= bot.cash) {
+      return { type: 'placeBid', amount: nextBid };
+    }
+    return { type: 'passAuction' };
+  }
+
+  // 3. Resolve debt if this bot owes funds
+  if (state.phase === 'debt' && state.debt?.playerId === botId) {
+    for (const prop of Object.values(state.properties)) {
+      if (prop.ownerId === botId && canSellUpgrade(state, botId, prop.tileIndex).ok) {
+        return { type: 'sellUpgrade', tileIndex: prop.tileIndex };
+      }
+    }
+    for (const prop of Object.values(state.properties)) {
+      if (prop.ownerId === botId && canMortgage(state, botId, prop.tileIndex).ok) {
+        return { type: 'mortgageProperty', tileIndex: prop.tileIndex };
+      }
+    }
+    return { type: 'declareBankruptcy' };
+  }
+
+  // 4. Turn-scoped phases
+  const current = getCurrentPlayer(state);
+  if (!current || current.id !== botId) return null;
+
+  if (state.phase === 'preRoll') {
+    if (bot.inJail) {
+      if (bot.getOutOfJailCards > 0) {
+        return { type: 'useJailCard' };
+      }
+      if (bot.cash >= JAIL_BAIL + 200) {
+        return { type: 'payBail' };
+      }
+    }
+
+    if (bot.cash > 350) {
+      for (const prop of Object.values(state.properties)) {
+        if (prop.ownerId !== botId) continue;
+        const tile = getTile(prop.tileIndex);
+        if (
+          tile.houseCost &&
+          bot.cash - tile.houseCost >= 200 &&
+          canBuildUpgrade(state, botId, prop.tileIndex).ok
+        ) {
+          return { type: 'buildUpgrade', tileIndex: prop.tileIndex };
+        }
+      }
+    }
+
+    return { type: 'rollDice' };
+  }
+
+  if (state.phase === 'awaitingBuyDecision' && state.pendingTileIndex !== null) {
+    const tile = getTile(state.pendingTileIndex);
+    const price = tile.price ?? 0;
+    let completesGroup = false;
+    if (tile.type === 'property' && tile.colorGroup) {
+      const groupTiles = getGroupTiles(tile.colorGroup);
+      const alreadyOwned = groupTiles.filter(
+        (t) => t.index !== tile.index && state.properties[t.index]?.ownerId === botId,
+      ).length;
+      completesGroup = alreadyOwned === groupTiles.length - 1;
+    }
+
+    if (bot.cash >= price && (bot.cash >= price + 120 || completesGroup)) {
+      return { type: 'buyProperty' };
+    }
+    return { type: 'declineProperty' };
+  }
+
+  if (state.phase === 'postRoll') {
+    if (bot.cash > 350) {
+      for (const prop of Object.values(state.properties)) {
+        if (prop.ownerId !== botId) continue;
+        const tile = getTile(prop.tileIndex);
+        if (
+          tile.houseCost &&
+          bot.cash - tile.houseCost >= 200 &&
+          canBuildUpgrade(state, botId, prop.tileIndex).ok
+        ) {
+          return { type: 'buildUpgrade', tileIndex: prop.tileIndex };
+        }
+      }
+    }
+
+    if (bot.cash > 400) {
+      for (const prop of Object.values(state.properties)) {
+        if (prop.ownerId !== botId || !prop.mortgaged) continue;
+        const tile = getTile(prop.tileIndex);
+        const cost = Math.ceil((tile.mortgageValue ?? Math.floor((tile.price ?? 0) / 2)) * 1.1);
+        if (bot.cash - cost >= 250 && canUnmortgage(state, botId, prop.tileIndex).ok) {
+          return { type: 'unmortgageProperty', tileIndex: prop.tileIndex };
+        }
+      }
+    }
+
+    return { type: 'endTurn' };
+  }
+
+  return null;
+}
