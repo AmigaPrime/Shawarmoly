@@ -243,7 +243,7 @@ export class ShawarmolyBoard {
     cork.position.y = 1.52;
     cork.castShadow = true;
     garlicJar.add(cork);
-    garlicJar.position.set(-11.3, -0.23, -4.8);
+    garlicJar.position.set(-11.3, -0.225, -4.8);
     this.group.add(garlicJar);
 
     // 3. Stacked pita plates (back-right countertop)
@@ -266,7 +266,7 @@ export class ShawarmolyBoard {
       pita.castShadow = true;
       plateStack.add(pita);
     }
-    plateStack.position.set(11.3, -0.23, -3.5);
+    plateStack.position.set(11.3, -0.225, -3.5);
     this.group.add(plateStack);
 
     // 4. Chili pepper cluster on mini cutting board (front-left)
@@ -286,7 +286,7 @@ export class ShawarmolyBoard {
       chili.castShadow = true;
       chiliBoard.add(chili);
     }
-    chiliBoard.position.set(-11.2, -0.23, 3.8);
+    chiliBoard.position.set(-11.2, -0.225, 3.8);
     chiliBoard.rotation.y = 0.3;
     this.group.add(chiliBoard);
 
@@ -318,7 +318,7 @@ export class ShawarmolyBoard {
       leaf.castShadow = true;
       mintPot.add(leaf);
     }
-    mintPot.position.set(0.2, -0.23, -11.4);
+    mintPot.position.set(0.2, -0.225, -11.4);
     this.group.add(mintPot);
 
     // 6. Wooden spatula (front-left-center)
@@ -355,18 +355,28 @@ export class ShawarmolyBoard {
     bambaGroup.add(pouchBody);
 
     const pouchRedStripe = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(1.38, 0.12, 0.48)),
+      this.trackGeo(new THREE.BoxGeometry(1.39, 0.07, 0.48)),
       redMat,
     );
-    pouchRedStripe.position.set(0, 0.37, -0.42);
+    pouchRedStripe.position.set(0, 0.435, -0.42);
     bambaGroup.add(pouchRedStripe);
 
     const pouchBlueStripe = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(1.38, 0.1, 0.34)),
+      this.trackGeo(new THREE.BoxGeometry(1.39, 0.07, 0.34)),
       bambaBlueMat,
     );
-    pouchBlueStripe.position.set(0, 0.37, 0.48);
+    pouchBlueStripe.position.set(0, 0.435, 0.48);
     bambaGroup.add(pouchBlueStripe);
+
+    for (const endZ of [-0.94, 0.94]) {
+      const crimpEnd = new THREE.Mesh(
+        this.trackGeo(new THREE.BoxGeometry(1.38, 0.06, 0.14)),
+        bambaYellowMat,
+      );
+      crimpEnd.position.set(0, 0.21, endZ);
+      crimpEnd.castShadow = true;
+      bambaGroup.add(crimpEnd);
+    }
 
     for (let b = 0; b < 4; b++) {
       const puff = new THREE.Mesh(
@@ -378,7 +388,7 @@ export class ShawarmolyBoard {
       puff.castShadow = true;
       bambaGroup.add(puff);
     }
-    bambaGroup.position.set(-0.6, -0.23, 11.45);
+    bambaGroup.position.set(-0.6, -0.225, 11.45);
     bambaGroup.rotation.y = -0.24;
     this.group.add(bambaGroup);
 
@@ -393,10 +403,10 @@ export class ShawarmolyBoard {
     matkotGroup.add(paddleFace);
 
     const paddleRing = new THREE.Mesh(
-      this.trackGeo(new THREE.CylinderGeometry(0.42, 0.42, 0.12, 16)),
+      this.trackGeo(new THREE.CylinderGeometry(0.42, 0.42, 0.04, 16)),
       bambaBlueMat,
     );
-    paddleRing.position.y = 0.055;
+    paddleRing.position.y = 0.115;
     matkotGroup.add(paddleRing);
 
     const paddleHandle = new THREE.Mesh(
@@ -415,7 +425,7 @@ export class ShawarmolyBoard {
     matkotBall.castShadow = true;
     matkotGroup.add(matkotBall);
 
-    matkotGroup.position.set(11.35, -0.23, 4.2);
+    matkotGroup.position.set(11.35, -0.225, 4.2);
     matkotGroup.rotation.y = -0.52;
     this.group.add(matkotGroup);
   }
