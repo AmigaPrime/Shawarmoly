@@ -397,4 +397,95 @@ export class SoundEngine {
       this.playTone({ freqStart: freq * 0.5, type: 'sawtooth', duration: dur, delay, gain: 0.05 });
     }
   }
+
+  /** Energetic Mario Party referee whistle / brass VS stinger + quick darbuka roll */
+  playShowdownStart(): void {
+    // Quick darbuka roll
+    const hits = [
+      { f1: 185, f2: 95, delay: 0 },
+      { f1: 215, f2: 110, delay: 0.055 },
+      { f1: 250, f2: 125, delay: 0.11 },
+    ];
+    for (const hit of hits) {
+      this.playTone({
+        freqStart: hit.f1,
+        freqEnd: hit.f2,
+        type: 'triangle',
+        duration: 0.06,
+        delay: hit.delay,
+        gain: 0.16,
+      });
+      this.playNoiseBurst(0.04, 2800, hit.delay, 0.055);
+    }
+
+    // Crisp referee whistle burst
+    this.playNoiseBurst(0.16, 3600, 0.14, 0.07);
+    this.playTone({
+      freqStart: 2580,
+      freqEnd: 2920,
+      type: 'sine',
+      duration: 0.09,
+      delay: 0.14,
+      gain: 0.08,
+    });
+    this.playTone({
+      freqStart: 2920,
+      freqEnd: 2680,
+      type: 'sine',
+      duration: 0.11,
+      delay: 0.22,
+      gain: 0.085,
+    });
+
+    // Punchy brass VS stinger chord
+    const stinger = [392.0, 493.88, 587.33, 783.99];
+    for (const [idx, freq] of stinger.entries()) {
+      const delay = 0.26 + idx * 0.02;
+      this.playTone({ freqStart: freq, type: 'triangle', duration: 0.34, delay, gain: 0.11 });
+      this.playTone({ freqStart: freq * 0.5, type: 'sawtooth', duration: 0.32, delay, gain: 0.04 });
+    }
+  }
+
+  /** Joyful rapid arcade victory arpeggio for Showdown winners */
+  playMinigameWin(): void {
+    const notes = [523.25, 659.25, 783.99, 1046.5, 1318.51, 1567.98];
+    for (const [idx, freq] of notes.entries()) {
+      const delay = idx * 0.055;
+      const isLast = idx === notes.length - 1;
+      const dur = isLast ? 0.48 : 0.14;
+      this.playTone({
+        freqStart: freq,
+        type: 'triangle',
+        duration: dur,
+        delay,
+        gain: isLast ? 0.15 : 0.12,
+      });
+      this.playTone({
+        freqStart: freq * 0.5,
+        type: 'sine',
+        duration: dur,
+        delay,
+        gain: 0.06,
+      });
+    }
+    this.playNoiseBurst(0.08, 4500, 0.28, 0.045);
+  }
+
+  /** Snappy, light percussive click/pop for slicing, catching, and pouring in mini-games */
+  playMinigameTick(): void {
+    this.playTone({
+      freqStart: 780,
+      freqEnd: 340,
+      type: 'triangle',
+      duration: 0.032,
+      gain: 0.1,
+    });
+    this.playTone({
+      freqStart: 1320,
+      type: 'sine',
+      duration: 0.024,
+      delay: 0.004,
+      gain: 0.055,
+    });
+  }
 }

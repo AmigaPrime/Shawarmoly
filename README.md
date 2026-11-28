@@ -7,6 +7,7 @@ An Overcooked-inspired, cartoony 3D Shawarma-themed Monopoly battle built with *
 - **40 Iconic Israeli Tiles**: Start at *Tahana Merkazit* (`₪200`), build your empire across *South TLV Classics* (*Dabush*, *Hakosem*), *Haifa Spit Wars* (*Emil*, *Hazan*, *Bambi*), *Shuk Machne Yehuda*, *Ramat Gan Titans*, *Galilee & North*, *Tel Aviv Food Icons*, *90s Israel Nostalgia*, and *Shawarma Empire Thrones* (*Golden Spit of HaTikva*).
 - **Pita Bastas & Shipudiya Palaces**: Upgrade complete color districts with 1–4 **Pita Bastas** and top them off with a **Shipudiya Palace**.
 - **Amba Rush & Savta's Secret**: Draw classic 90s Israeli twist cards, scoop the **Free Amba & Chips Pot**, ride *Sherut Taxi #4* and *Egged Bus 480*, or survive a *Misrad HaBriut* Health Audit (unless you hold a *Clean Audit Pass*!).
+- **Shawarma Showdowns**: When a chef lands on or passes an active rival, movement pauses for a randomly selected duel: Spit Carve Frenzy, Laffa Order Rush, Precision Amba Pour, or Falling Bamba Catch. The winner earns cash, ties pay both chefs, and the turn resumes where it stopped. Hosts can disable Showdowns in the lobby.
 - **8 Collectible Chef Tokens**: *Shani's Toque*, *HaTikva Spit*, *Mega Laffa*, *Amba Squeeze*, *Kadur Falafel*, *Wolt Scooter*, *Skhug Chili*, and *Mangal Tongs*.
 - **Real-Time Multiplayer & Serverless Fallback**: WebSocket rooms locally, with automatic HTTP `/api/*` fallback for Vercel serverless hosting.
 

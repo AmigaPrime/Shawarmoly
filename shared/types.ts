@@ -172,9 +172,58 @@ export interface PlayerState {
   lapsCompleted: number;
 }
 
+export type MinigameId = 'spit-carve' | 'laffa-builder' | 'amba-pour' | 'bamba-catch';
+
+export interface MinigameDefinition {
+  id: MinigameId;
+  name: string;
+  tagline: string;
+  instructions: string;
+  emoji: string;
+  accentColor: string;
+  durationMs: number;
+  maxScore: number;
+}
+
+export interface MinigameState {
+  id: string;
+  gameId: MinigameId;
+  tileIndex: number;
+  challengerId: string;
+  opponentId: string;
+  stake: number;
+  seed: number;
+  startedAt: number;
+  endsAt: number;
+  scores: Record<string, number>;
+  movement: {
+    steps: number;
+    diceTotal: number;
+    lapsBefore: number;
+    collectGo: boolean;
+    stealOnPass: boolean;
+    rentMultiplier?: number;
+    forcedCard?: GameCard;
+  };
+}
+
+export interface MinigameResult {
+  id: string;
+  gameId: MinigameId;
+  tileIndex: number;
+  challengerId: string;
+  opponentId: string;
+  scores: Record<string, number>;
+  winnerId: string | null;
+  stake: number;
+  finishedAt: number;
+  summary: string;
+}
+
 export type TurnPhase =
   | 'preRoll'
   | 'choosingBoon'
+  | 'minigame'
   | 'awaitingBuyDecision'
   | 'auction'
   | 'debt'
@@ -206,6 +255,7 @@ export interface GameSettings {
   freeParkingPot: boolean;
   doubleGoBonus: boolean;
   roguelikeMode: boolean;
+  minigamesEnabled: boolean;
 }
 
 export interface LogEntry {
@@ -261,6 +311,8 @@ export interface GameState {
   heatLevel: number;
   activeMutator: HaflaMutator | null;
   pendingBoon: PendingBoonChoice | null;
+  minigame: MinigameState | null;
+  lastMinigameResult: MinigameResult | null;
 }
 
 export interface GameEvent {
@@ -285,12 +337,15 @@ export interface GameEvent {
     | 'critRent'
     | 'lightningZap'
     | 'haflaHeatUp'
-    | 'diceRerolled';
+    | 'diceRerolled'
+    | 'minigameStarted'
+    | 'minigameFinished';
   playerId?: string;
   targetPlayerId?: string;
   tileIndex?: number;
   fromTile?: number;
   toTile?: number;
+  steps?: number;
   amount?: number;
   dice?: [number, number];
   message?: string;
@@ -330,6 +385,7 @@ export type ClientMessage =
   | { type: 'chooseBoon'; boonId: string }
   | { type: 'rerollBoons' }
   | { type: 'rerollDice' }
+  | { type: 'submitMinigameScore'; minigameId: string; score: number }
   | { type: 'leaveRoom' }
   | { type: 'ping' };
 

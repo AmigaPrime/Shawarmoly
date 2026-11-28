@@ -26,11 +26,23 @@ import {
   MAX_JAIL_TURNS,
   MAX_PLAYERS,
   MAX_REROLL_TOKENS,
+  MINIGAME_BASE_STAKE,
+  MINIGAME_HEAT_STAKE_STEP,
+  MINIGAME_MAX_STAKE,
+  MINIGAME_SERVER_GRACE_MS,
+  MINIGAME_START_BUFFER_MS,
+  MINIGAME_TIE_BONUS,
   MIN_PLAYERS,
   PASS_GO_BONUS,
   PIECE_CATALOG,
   STARTING_REROLL_TOKENS,
 } from '../shared/constants.js';
+import {
+  clampMinigameScore,
+  generateBotMinigameScore,
+  getMinigameDefinition,
+  pickRandomMinigame,
+} from '../shared/minigames.js';
 import type {
   BoardTile,
   ClientMessage,
@@ -40,6 +52,8 @@ import type {
   GameSettings,
   GameState,
   LogEntry,
+  MinigameResult,
+  MinigameState,
   PendingBoonChoice,
   PieceId,
   PlayerState,
@@ -105,6 +119,7 @@ export function createInitialGameState(
       freeParkingPot: settings?.freeParkingPot ?? true,
       doubleGoBonus: settings?.doubleGoBonus ?? false,
       roguelikeMode: settings?.roguelikeMode ?? true,
+      minigamesEnabled: settings?.minigamesEnabled ?? true,
     },
     players: [],
     turnOrder: [],
@@ -124,6 +139,8 @@ export function createInitialGameState(
     heatLevel: 1,
     activeMutator: null,
     pendingBoon: null,
+    minigame: null,
+    lastMinigameResult: null,
   };
 }
 
@@ -606,7 +623,7 @@ function offerBoonChoice(
   pushLog(state, `${player.name} received a Boon offer (${reason})!`, 'card');
 }
 
-function awardPassGo(state: GameState, player: PlayerState, landedExactGo: boolean): void {
+function awardPassGo(state: GameState, player: PlayerState, landedExactGo: boolean): number {
   let bonus = landedExactGo && state.settings.doubleGoBonus ? PASS_GO_BONUS * 2 : PASS_GO_BONUS;
   if (state.settings.roguelikeMode) {
     bonus += getBoonValue(player.boons, 'goBonus');
@@ -622,29 +639,50 @@ function awardPassGo(state: GameState, player: PlayerState, landedExactGo: boole
     `${player.name} ${landedExactGo ? 'landed on' : 'passed'} Tahana Merkazit (GO) and collected ₪${bonus}!`,
     'money',
   );
+  return bonus;
 }
 
-function movePlayerBySteps(
+function continueMovement(
   state: GameState,
   player: PlayerState,
-  steps: number,
+  movement: MinigameState['movement'],
   events: GameEvent[],
-  allowPassGo = true,
+  now: number,
+  rng?: () => number,
 ): void {
   const fromTile = player.position;
-  const rawNext = fromTile + steps;
-  const toTile = ((rawNext % BOARD_SIZE) + BOARD_SIZE) % BOARD_SIZE;
+  const { steps } = movement;
+  let movedSteps = steps;
+  let rival: PlayerState | undefined;
+  if (state.settings.minigamesEnabled) {
+    const direction = Math.sign(steps);
+    for (let distance = 1; distance <= Math.abs(steps); distance++) {
+      const tileIndex = (fromTile + distance * direction + BOARD_SIZE) % BOARD_SIZE;
+      rival = state.players.find(
+        (other) =>
+          other.position === tileIndex &&
+          other.id !== player.id &&
+          !other.bankrupt &&
+          !other.inJail,
+      );
+      if (rival) {
+        movedSteps = distance * direction;
+        break;
+      }
+    }
+  }
 
-  if (state.settings.roguelikeMode && steps > 1) {
+  const rawNext = fromTile + movedSteps;
+  const toTile = (rawNext + BOARD_SIZE) % BOARD_SIZE;
+  const remaining = steps - movedSteps;
+  const passedSteps = movedSteps - (remaining === 0 ? 1 : 0);
+  if (state.settings.roguelikeMode && movement.stealOnPass && passedSteps > 0) {
     const stealAmt = getBoonValue(player.boons, 'passSteal');
     if (stealAmt > 0) {
-      const passedTiles = new Set<number>();
-      for (let s = 1; s < steps; s++) {
-        passedTiles.add((fromTile + s) % BOARD_SIZE);
-      }
       for (const other of state.players) {
         if (other.id === player.id || other.bankrupt || other.inJail) continue;
-        if (passedTiles.has(other.position)) {
+        const distance = (other.position - fromTile + BOARD_SIZE) % BOARD_SIZE;
+        if (distance > 0 && distance <= passedSteps) {
           const stolen = Math.min(other.cash, stealAmt);
           if (stolen > 0) {
             other.cash -= stolen;
@@ -664,46 +702,40 @@ function movePlayerBySteps(
     }
   }
 
-  if (allowPassGo && steps > 0 && rawNext >= BOARD_SIZE) {
-    awardPassGo(state, player, toTile === 0);
+  if (movedSteps !== 0) {
+    const goBonus =
+      movement.collectGo && movedSteps > 0 && rawNext >= BOARD_SIZE
+        ? awardPassGo(state, player, toTile === 0 && remaining === 0)
+        : undefined;
+    player.position = toTile;
+    events.push({
+      type: 'playerMoved',
+      playerId: player.id,
+      fromTile,
+      toTile,
+      steps: movedSteps,
+      amount: goBonus,
+    });
   }
 
-  player.position = toTile;
-  events.push({
-    type: 'playerMoved',
-    playerId: player.id,
-    fromTile,
-    toTile,
-  });
-}
-
-function movePlayerToTile(
-  state: GameState,
-  player: PlayerState,
-  targetIndex: number,
-  events: GameEvent[],
-  passGo = true,
-): void {
-  const fromTile = player.position;
-  const toTile = ((targetIndex % BOARD_SIZE) + BOARD_SIZE) % BOARD_SIZE;
-  if (passGo && toTile <= fromTile && toTile !== fromTile) {
-    awardPassGo(state, player, toTile === 0);
+  if (rival) {
+    startMinigame(state, player, rival, { ...movement, steps: remaining }, events, now, rng);
+    return;
   }
-  player.position = toTile;
-  events.push({
-    type: 'playerMoved',
-    playerId: player.id,
-    fromTile,
-    toTile,
-  });
+
+  resolveLandedTile(state, player, movement, events, now, rng);
+  if (state.phase !== 'minigame') {
+    maybeTriggerLapBoon(state, player, movement.lapsBefore, events, rng);
+  }
 }
 
 function resolveCard(
   state: GameState,
   player: PlayerState,
   card: GameCard,
-  diceTotal: number,
+  movement: MinigameState['movement'],
   events: GameEvent[],
+  now: number,
   rng?: () => number,
 ): void {
   state.lastCard = {
@@ -748,26 +780,64 @@ function resolveCard(
       return;
     }
     case 'moveTo': {
-      movePlayerToTile(state, player, effect.tileIndex, events, effect.passGo ?? true);
-      resolveLandedTile(state, player, diceTotal, events, undefined, undefined, rng);
+      const steps = (effect.tileIndex - player.position + BOARD_SIZE) % BOARD_SIZE;
+      continueMovement(
+        state,
+        player,
+        {
+          steps,
+          diceTotal: movement.diceTotal,
+          lapsBefore: movement.lapsBefore,
+          collectGo: effect.passGo ?? true,
+          stealOnPass: false,
+        },
+        events,
+        now,
+        rng,
+      );
       return;
     }
     case 'moveRelative': {
-      movePlayerBySteps(state, player, effect.delta, events, effect.delta > 0);
-      resolveLandedTile(state, player, diceTotal, events, undefined, undefined, rng);
+      continueMovement(
+        state,
+        player,
+        {
+          steps: effect.delta,
+          diceTotal: movement.diceTotal,
+          lapsBefore: movement.lapsBefore,
+          collectGo: effect.delta > 0,
+          stealOnPass: true,
+        },
+        events,
+        now,
+        rng,
+      );
       return;
     }
     case 'nearest': {
-      let targetIndex = player.position;
+      let steps = 0;
       for (let step = 1; step <= BOARD_SIZE; step++) {
         const idx = (player.position + step) % BOARD_SIZE;
         if (getTile(idx).type === effect.targetType) {
-          targetIndex = idx;
+          steps = step;
           break;
         }
       }
-      movePlayerToTile(state, player, targetIndex, events, true);
-      resolveLandedTile(state, player, diceTotal, events, effect.rentMultiplier, undefined, rng);
+      continueMovement(
+        state,
+        player,
+        {
+          steps,
+          diceTotal: movement.diceTotal,
+          lapsBefore: movement.lapsBefore,
+          collectGo: true,
+          stealOnPass: false,
+          rentMultiplier: effect.rentMultiplier,
+        },
+        events,
+        now,
+        rng,
+      );
       return;
     }
     case 'goToJail': {
@@ -836,13 +906,13 @@ function resolveCard(
 function resolveLandedTile(
   state: GameState,
   player: PlayerState,
-  diceTotal: number,
+  movement: MinigameState['movement'],
   events: GameEvent[],
-  rentMultiplier?: number,
-  forcedCard?: GameCard,
+  now: number,
   rng?: () => number,
 ): void {
   const tile = getTile(player.position);
+  const { forcedCard, diceTotal, rentMultiplier } = movement;
   switch (tile.type) {
     case 'go':
     case 'jail': {
@@ -907,7 +977,7 @@ function resolveLandedTile(
         forcedCard && forcedCard.deck === 'chance'
           ? forcedCard
           : CHANCE_CARDS[Math.floor(Math.random() * CHANCE_CARDS.length)]!;
-      resolveCard(state, player, card, diceTotal, events, rng);
+      resolveCard(state, player, card, movement, events, now, rng);
       return;
     }
     case 'community': {
@@ -915,7 +985,7 @@ function resolveLandedTile(
         forcedCard && forcedCard.deck === 'community'
           ? forcedCard
           : COMMUNITY_CARDS[Math.floor(Math.random() * COMMUNITY_CARDS.length)]!;
-      resolveCard(state, player, card, diceTotal, events, rng);
+      resolveCard(state, player, card, movement, events, now, rng);
       return;
     }
     case 'property':
@@ -1051,6 +1121,8 @@ export function startGame(state: GameState, requesterId: string, rng?: () => num
   next.winnerId = null;
   next.heatLevel = 1;
   next.pendingBoon = null;
+  next.minigame = null;
+  next.lastMinigameResult = null;
 
   const firstPlayer = getCurrentPlayer(next)!;
   const events: GameEvent[] = [
@@ -1226,12 +1298,77 @@ function maybeTriggerLapBoon(
   }
 }
 
+function startMinigame(
+  state: GameState,
+  player: PlayerState,
+  rival: PlayerState,
+  movement: MinigameState['movement'],
+  events: GameEvent[],
+  now: number,
+  rng?: () => number,
+): void {
+  const def = pickRandomMinigame(rng);
+  const stake = Math.min(
+    MINIGAME_MAX_STAKE,
+    MINIGAME_BASE_STAKE + Math.max(0, state.heatLevel - 1) * MINIGAME_HEAT_STAKE_STEP,
+  );
+  const seed = Math.floor((rng ?? Math.random)() * 1_000_000) + 1;
+  const tileIndex = player.position;
+
+  state.minigame = {
+    id: crypto.randomUUID(),
+    gameId: def.id,
+    tileIndex,
+    challengerId: player.id,
+    opponentId: rival.id,
+    stake,
+    seed,
+    startedAt: now,
+    endsAt: now + def.durationMs + MINIGAME_START_BUFFER_MS,
+    scores: {},
+    movement,
+  };
+  state.phase = 'minigame';
+
+  const msg = `⚔️ SHOWDOWN! ${player.name} met ${rival.name} at ${getTile(tileIndex).name} — ${def.name}!`;
+  events.push({
+    type: 'minigameStarted',
+    playerId: player.id,
+    targetPlayerId: rival.id,
+    tileIndex,
+    amount: stake,
+    message: msg,
+  });
+  pushLog(state, msg, 'card');
+}
+
+function completeForwardRoll(
+  state: GameState,
+  player: PlayerState,
+  total: number,
+  lapsBefore: number,
+  events: GameEvent[],
+  forcedCard: GameCard | undefined,
+  rng: (() => number) | undefined,
+  now: number,
+): void {
+  continueMovement(
+    state,
+    player,
+    { steps: total, diceTotal: total, lapsBefore, collectGo: true, stealOnPass: true, forcedCard },
+    events,
+    now,
+    rng,
+  );
+}
+
 export function rollDice(
   state: GameState,
   playerId: string,
   forcedDice?: [number, number],
   forcedCard?: GameCard,
   rng?: () => number,
+  now = Date.now(),
 ): EngineResult {
   if (state.status !== 'playing') {
     return errorResult(state, 'Game is not in progress');
@@ -1259,7 +1396,7 @@ export function rollDice(
     die2,
     total,
     isDoubles,
-    rolledAt: Date.now(),
+    rolledAt: now,
   };
 
   events.push({
@@ -1279,9 +1416,7 @@ export function rollDice(
         `${player.name} rolled doubles (${die1}+${die2}) and escaped Misrad HaBriut!`,
         'info',
       );
-      movePlayerBySteps(next, player, total, events, true);
-      resolveLandedTile(next, player, total, events, undefined, forcedCard, rng);
-      maybeTriggerLapBoon(next, player, lapsBefore, events, rng);
+      completeForwardRoll(next, player, total, lapsBefore, events, forcedCard, rng, now);
       return { state: next, events };
     }
 
@@ -1305,9 +1440,7 @@ export function rollDice(
         return { state: next, events };
       }
       pushLog(next, `${player.name} paid ₪${bailCost} bail on 3rd turn and moved ${total}`, 'info');
-      movePlayerBySteps(next, player, total, events, true);
-      resolveLandedTile(next, player, total, events, undefined, forcedCard, rng);
-      maybeTriggerLapBoon(next, player, lapsBefore, events, rng);
+      completeForwardRoll(next, player, total, lapsBefore, events, forcedCard, rng, now);
       return { state: next, events };
     }
 
@@ -1381,9 +1514,143 @@ export function rollDice(
     `${player.name} rolled ${die1} + ${die2} = ${total}${isDoubles ? ' (DOUBLES!)' : ''}`,
     'info',
   );
-  movePlayerBySteps(next, player, total, events, true);
-  resolveLandedTile(next, player, total, events, undefined, forcedCard, rng);
-  maybeTriggerLapBoon(next, player, lapsBefore, events, rng);
+  completeForwardRoll(next, player, total, lapsBefore, events, forcedCard, rng, now);
+  return { state: next, events };
+}
+
+function finalizeMinigame(
+  state: GameState,
+  events: GameEvent[],
+  now: number,
+  rng?: () => number,
+): void {
+  const mg = state.minigame!;
+  const challenger = findPlayer(state, mg.challengerId)!;
+  const opponent = findPlayer(state, mg.opponentId)!;
+  const def = getMinigameDefinition(mg.gameId);
+
+  const challengerScore = mg.scores[mg.challengerId] ?? 0;
+  const opponentScore = mg.scores[mg.opponentId] ?? 0;
+
+  let winnerId: string | null = null;
+  let loserId: string | null = null;
+  let summary: string;
+
+  if (challengerScore !== opponentScore) {
+    const challengerWon = challengerScore > opponentScore;
+    const winner = challengerWon ? challenger : opponent;
+    const loser = challengerWon ? opponent : challenger;
+    winnerId = winner.id;
+    loserId = loser.id;
+
+    const transferred = Math.min(loser.cash, mg.stake);
+    loser.cash -= transferred;
+    winner.cash += mg.stake;
+
+    summary = `${def.emoji} ${winner.name} defeated ${loser.name} in ${def.name} (${Math.max(challengerScore, opponentScore)}–${Math.min(challengerScore, opponentScore)}) and won ₪${mg.stake}!`;
+  } else {
+    challenger.cash += MINIGAME_TIE_BONUS;
+    opponent.cash += MINIGAME_TIE_BONUS;
+    summary = `${def.emoji} ${challenger.name} & ${opponent.name} tied ${def.name} (${challengerScore}–${opponentScore}) — +₪${MINIGAME_TIE_BONUS} Hafla crowd bonus each!`;
+  }
+
+  const result: MinigameResult = {
+    id: mg.id,
+    gameId: mg.gameId,
+    tileIndex: mg.tileIndex,
+    challengerId: mg.challengerId,
+    opponentId: mg.opponentId,
+    scores: { ...mg.scores },
+    winnerId,
+    stake: mg.stake,
+    finishedAt: now,
+    summary,
+  };
+
+  state.lastMinigameResult = result;
+  state.minigame = null;
+  state.phase = 'postRoll';
+
+  events.push({
+    type: 'minigameFinished',
+    playerId: winnerId ?? mg.challengerId,
+    targetPlayerId: loserId ?? mg.opponentId,
+    tileIndex: mg.tileIndex,
+    amount: winnerId ? mg.stake : MINIGAME_TIE_BONUS,
+    message: summary,
+  });
+  pushLog(state, summary, winnerId ? 'win' : 'money');
+  continueMovement(state, challenger, mg.movement, events, now, rng);
+}
+
+export function submitMinigameScore(
+  state: GameState,
+  playerId: string,
+  minigameId: string,
+  rawScore: number,
+  now = Date.now(),
+  rng?: () => number,
+): EngineResult {
+  if (state.status !== 'playing' || state.phase !== 'minigame' || !state.minigame) {
+    return errorResult(state, 'No active mini-game showdown');
+  }
+  if (state.minigame.id !== minigameId) {
+    return errorResult(state, 'Mini-game ID mismatch');
+  }
+  if (playerId !== state.minigame.challengerId && playerId !== state.minigame.opponentId) {
+    return errorResult(state, 'You are not dueling in this mini-game');
+  }
+  if (state.minigame.scores[playerId] !== undefined) {
+    return errorResult(state, 'You have already submitted your score');
+  }
+  if (now >= state.minigame.endsAt + MINIGAME_SERVER_GRACE_MS) {
+    return errorResult(state, 'Mini-game has expired');
+  }
+
+  const next = cloneState(state);
+  const mg = next.minigame!;
+  mg.scores[playerId] = clampMinigameScore(mg.gameId, rawScore);
+
+  const otherId = playerId === mg.challengerId ? mg.opponentId : mg.challengerId;
+  const other = findPlayer(next, otherId);
+  if (other?.isBot && mg.scores[otherId] === undefined) {
+    mg.scores[otherId] = generateBotMinigameScore(mg.gameId, rng);
+  }
+
+  const events: GameEvent[] = [];
+  if (mg.scores[mg.challengerId] !== undefined && mg.scores[mg.opponentId] !== undefined) {
+    finalizeMinigame(next, events, now, rng);
+  }
+  return { state: next, events };
+}
+
+export function resolveExpiredMinigame(
+  state: GameState,
+  now = Date.now(),
+  rng?: () => number,
+): EngineResult {
+  if (state.status !== 'playing' || state.phase !== 'minigame' || !state.minigame) {
+    return errorResult(state, 'No active mini-game showdown');
+  }
+  const challenger = findPlayer(state, state.minigame.challengerId);
+  const opponent = findPlayer(state, state.minigame.opponentId);
+  const bothBots = Boolean(challenger?.isBot && opponent?.isBot);
+
+  if (!bothBots && now < state.minigame.endsAt + MINIGAME_SERVER_GRACE_MS) {
+    return errorResult(state, 'Mini-game has not expired yet');
+  }
+
+  const next = cloneState(state);
+  const mg = next.minigame!;
+  for (const duelistId of [mg.challengerId, mg.opponentId]) {
+    if (mg.scores[duelistId] === undefined) {
+      const duelist = findPlayer(next, duelistId);
+      mg.scores[duelistId] = duelist?.isBot ? generateBotMinigameScore(mg.gameId, rng) : 0;
+    }
+  }
+
+  const events: GameEvent[] = [];
+  finalizeMinigame(next, events, now, rng);
   return { state: next, events };
 }
 
@@ -1898,6 +2165,9 @@ export function proposeTrade(
   if (state.status !== 'playing') {
     return errorResult(state, 'Game is not in progress');
   }
+  if (state.phase === 'minigame') {
+    return errorResult(state, 'Trading is paused during a showdown');
+  }
   if (state.activeTrade) {
     return errorResult(state, 'A trade offer is already active');
   }
@@ -1965,6 +2235,9 @@ export function respondTrade(
 ): EngineResult {
   if (state.status !== 'playing' || !state.activeTrade) {
     return errorResult(state, 'No active trade offer');
+  }
+  if (state.phase === 'minigame') {
+    return errorResult(state, 'Trading is paused during a showdown');
   }
   const trade = state.activeTrade;
   if (trade.id !== tradeId) {
@@ -2036,6 +2309,9 @@ export function cancelTrade(state: GameState, playerId: string, tradeId: string)
   if (state.status !== 'playing' || !state.activeTrade) {
     return errorResult(state, 'No active trade offer');
   }
+  if (state.phase === 'minigame') {
+    return errorResult(state, 'Trading is paused during a showdown');
+  }
   if (state.activeTrade.id !== tradeId) {
     return errorResult(state, 'Trade ID mismatch');
   }
@@ -2060,7 +2336,8 @@ export function declareBankruptcy(state: GameState, playerId: string): EngineRes
   }
   const current = getCurrentPlayer(state);
   const inDebt = state.phase === 'debt' && state.debt?.playerId === playerId;
-  const onOwnTurn = current?.id === playerId && state.phase !== 'auction';
+  const onOwnTurn =
+    current?.id === playerId && state.phase !== 'auction' && state.phase !== 'minigame';
   if (!inDebt && !onOwnTurn) {
     return errorResult(state, 'Cannot declare bankruptcy right now');
   }
@@ -2170,6 +2447,19 @@ export function chooseBotAction(state: GameState, botId: string): ClientMessage 
 
   const bot = findPlayer(state, botId);
   if (!bot || bot.bankrupt) return null;
+
+  // During a showdown, bot duelists score before any normal turn or trade actions.
+  if (state.phase === 'minigame' && state.minigame) {
+    const mg = state.minigame;
+    if ((botId === mg.challengerId || botId === mg.opponentId) && mg.scores[botId] === undefined) {
+      return {
+        type: 'submitMinigameScore',
+        minigameId: mg.id,
+        score: generateBotMinigameScore(mg.gameId),
+      };
+    }
+    return null;
+  }
 
   // 1. Respond to an incoming trade aimed at this bot
   if (state.activeTrade && state.activeTrade.toPlayerId === botId) {

@@ -68,6 +68,7 @@ export class LobbyView {
     freeParkingPot: true,
     doubleGoBonus: false,
     roguelikeMode: true,
+    minigamesEnabled: true,
   };
 
   private errorMsg: string | null = null;
@@ -220,6 +221,10 @@ export class LobbyView {
                     <span>⚡ Hades Roguelike Mode (God Boons &amp; Hafla Heat)</span>
                     <input type="checkbox" id="landing-roguelike-toggle" />
                   </label>
+                  <label class="toggle-line toggle-line-minigame">
+                    <span>🎮 Shawarma Mini-Games (Mario Party Showdowns)</span>
+                    <input type="checkbox" id="landing-minigames-toggle" />
+                  </label>
                 </div>
                 <button type="button" id="btn-create-room" class="btn btn-primary btn-lg" style="width: 100%;">
                   🍳 Open New Kitchen Room
@@ -347,6 +352,14 @@ export class LobbyView {
       roguelikeToggle.checked = this.createSettings.roguelikeMode;
       roguelikeToggle.addEventListener('change', () => {
         this.createSettings.roguelikeMode = roguelikeToggle.checked;
+      });
+    }
+
+    const minigamesToggle = this.root.querySelector<HTMLInputElement>('#landing-minigames-toggle');
+    if (minigamesToggle) {
+      minigamesToggle.checked = this.createSettings.minigamesEnabled;
+      minigamesToggle.addEventListener('change', () => {
+        this.createSettings.minigamesEnabled = minigamesToggle.checked;
       });
     }
 
@@ -578,6 +591,15 @@ export class LobbyView {
                     ${isHost ? '' : 'disabled'}
                   />
                 </label>
+                <label class="toggle-line toggle-line-minigame">
+                  <span>🎮 Shawarma Mini-Games (Mario Party Showdowns)</span>
+                  <input
+                    type="checkbox"
+                    id="wait-minigames-toggle"
+                    ${state.settings.minigamesEnabled ? 'checked' : ''}
+                    ${isHost ? '' : 'disabled'}
+                  />
+                </label>
               </div>
             </div>
           </div>
@@ -675,6 +697,16 @@ export class LobbyView {
         if (isHost) {
           this.callbacks.onUpdateSettings({
             roguelikeMode: (e.target as HTMLInputElement).checked,
+          });
+        }
+      });
+
+    this.root
+      .querySelector<HTMLInputElement>('#wait-minigames-toggle')
+      ?.addEventListener('change', (e) => {
+        if (isHost) {
+          this.callbacks.onUpdateSettings({
+            minigamesEnabled: (e.target as HTMLInputElement).checked,
           });
         }
       });

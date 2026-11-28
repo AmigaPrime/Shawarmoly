@@ -617,16 +617,11 @@ export class PieceController {
             } else if (
               ev.type === 'playerMoved' &&
               ev.fromTile !== undefined &&
-              ev.toTile !== undefined &&
-              ev.fromTile !== ev.toTile
+              ev.steps !== undefined
             ) {
               const from = ev.fromTile;
-              const to = ev.toTile;
-              const backwardSteps = (from - to + 40) % 40;
-              const forwardSteps = (to - from + 40) % 40;
-              const isBackward = backwardSteps > 0 && backwardSteps <= 6 && to !== 0;
-              const steps = isBackward ? backwardSteps : forwardSteps;
-              const dir = isBackward ? -1 : 1;
+              const steps = Math.abs(ev.steps);
+              const dir = Math.sign(ev.steps);
               const perHopDuration = steps <= 12 ? 0.13 : Math.max(0.05, 1.4 / steps);
 
               for (let s = 1; s <= steps; s++) {

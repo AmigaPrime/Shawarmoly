@@ -7,6 +7,7 @@ import {
   JAIL_BAIL,
   PIECE_CATALOG,
 } from '../../shared/constants';
+import { getMinigameDefinition } from '../../shared/minigames';
 import type { GameState, PlayerState } from '../../shared/types';
 import type { CameraPreset } from '../three/sceneManager';
 
@@ -341,6 +342,14 @@ export class HudView {
         ? `👑 ${escapeHtml(winner.name)} rules the Shawarma Empire!`
         : '👑 Match Finished!';
     }
+    if (state.phase === 'minigame' && state.minigame) {
+      const challenger = state.players.find((p) => p.id === state.minigame?.challengerId);
+      const opponent = state.players.find((p) => p.id === state.minigame?.opponentId);
+      const game = getMinigameDefinition(state.minigame.gameId);
+      const cName = escapeHtml(challenger?.name ?? 'Chef A');
+      const oName = escapeHtml(opponent?.name ?? 'Chef B');
+      return `⚔️ SHAWARMA SHOWDOWN! ${cName} vs ${oName} — ${escapeHtml(game.name)}!`;
+    }
     if (state.phase === 'choosingBoon' && state.pendingBoon) {
       if (state.pendingBoon.playerId === playerId) {
         return '⚡ Choose your Shawarma God Boon!';
@@ -404,7 +413,7 @@ export class HudView {
       return `<span class="badge badge-host" style="font-size: 0.9rem; padding: 7px 16px; text-transform: none;">${chipText}</span>`;
     }
 
-    if (!me || me.bankrupt || state.status === 'finished') {
+    if (!me || me.bankrupt || state.status === 'finished' || state.phase === 'minigame') {
       return '';
     }
 

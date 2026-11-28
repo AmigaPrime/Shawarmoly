@@ -18,6 +18,7 @@ import type {
   PlayerState,
   TradeOffer,
 } from '../../shared/types';
+import { MinigameArena, renderMinigameResultModal } from './minigames';
 
 export interface ModalCallbacks {
   onBuyProperty(): void;
@@ -33,6 +34,8 @@ export interface ModalCallbacks {
   onCancelTrade(tradeId: string): void;
   onChooseBoon(boonId: string): void;
   onRerollBoons(): void;
+  onSubmitMinigameScore(minigameId: string, score: number): void;
+  onMinigameTick?: () => void;
   onBackToLobby(): void;
   onCloseTile(): void;
 }
@@ -83,15 +86,25 @@ export class ModalManager {
 
   private lastAutoBuyKey: string | null = null;
   private dismissedCardAt: number | null = null;
+  private dismissedMinigameResultId: string | null = null;
   private auctionTickTimer: number | null = null;
   private lastAuctionRenderKey: string | null = null;
   private animationHeld = false;
+  private minigameArena: MinigameArena;
 
   private tradeDraft: TradeDraft | null = null;
 
   constructor(root: HTMLElement, callbacks: ModalCallbacks) {
     this.root = root;
     this.callbacks = callbacks;
+    this.minigameArena = new MinigameArena(this.root, {
+      onSubmitScore: (minigameId, score) => {
+        this.callbacks.onSubmitMinigameScore(minigameId, score);
+      },
+      onTick: () => {
+        this.callbacks.onMinigameTick?.();
+      },
+    });
   }
 
   setAnimationHold(held: boolean): void {
@@ -192,6 +205,7 @@ export class ModalManager {
 
   closeAll(): void {
     this.stopAuctionTicker();
+    this.minigameArena.unmount();
     this.lastAuctionRenderKey = null;
     this.manualModal = { kind: 'none' };
     this.tradeDraft = null;
@@ -222,11 +236,22 @@ export class ModalManager {
       // Priority 1: Victory Modal
       if (state.status === 'finished') {
         this.stopAuctionTicker();
+        this.minigameArena.unmount();
         this.lastAuctionRenderKey = null;
         this.root.classList.remove('is-hidden');
         this.renderVictoryModal(state);
         return;
       }
+
+      // Priority 1.5: Live Mario Party Shawarma Showdown Mini-Game
+      if (state.phase === 'minigame' && state.minigame) {
+        this.stopAuctionTicker();
+        this.lastAuctionRenderKey = null;
+        this.root.classList.remove('is-hidden');
+        this.minigameArena.mountOrUpdate(state, playerId);
+        return;
+      }
+      this.minigameArena.unmount();
 
       // Priority 2: Live Auction Overlay
       if (state.phase === 'auction' && state.auction) {
@@ -258,6 +283,22 @@ export class ModalManager {
         return;
       }
 
+      // Priority 3.5: Unseen Showdown Result Banner
+      if (
+        state.lastMinigameResult &&
+        state.lastMinigameResult.id !== this.dismissedMinigameResultId &&
+        (state.lastMinigameResult.challengerId === playerId ||
+          state.lastMinigameResult.opponentId === playerId)
+      ) {
+        const result = state.lastMinigameResult;
+        this.root.classList.remove('is-hidden');
+        renderMinigameResultModal(this.root, result, state, () => {
+          this.dismissedMinigameResultId = result.id;
+          this.render();
+        });
+        return;
+      }
+
       // Priority 4: Unseen Amba Rush / Savta's Secret Card Reveal
       if (state.lastCard && state.lastCard.drawnAt !== this.dismissedCardAt) {
         this.root.classList.remove('is-hidden');
@@ -266,6 +307,7 @@ export class ModalManager {
       }
     } else {
       this.stopAuctionTicker();
+      this.minigameArena.unmount();
       this.lastAuctionRenderKey = null;
     }
 

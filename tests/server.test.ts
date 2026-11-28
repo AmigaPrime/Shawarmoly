@@ -8,7 +8,13 @@ import { handleApiRequest } from '../server/httpApi';
 import { createShawarmolyServer } from '../server/index';
 import { RoomManager } from '../server/roomManager';
 import { PIECE_CATALOG } from '../shared/constants';
-import type { ClientMessage, GameEvent, GameState, ServerMessage } from '../shared/types';
+import type {
+  ClientMessage,
+  GameEvent,
+  GameState,
+  MinigameState,
+  ServerMessage,
+} from '../shared/types';
 
 interface TestClient {
   ws: WebSocket;
@@ -590,6 +596,7 @@ describe('Shawarmoly Server & Multiplayer WebSocket Integration', () => {
         freeParkingPot: false,
         doubleGoBonus: true,
         roguelikeMode: true,
+        minigamesEnabled: true,
       },
     });
 
@@ -989,5 +996,180 @@ describe('Shawarmoly Serverless HTTP API (Vercel Mode)', () => {
     expect(pollBotBody.unchanged).toBe(false);
     expect(pollBotBody.version).toBeGreaterThan(botVersion);
     expect(pollBotBody.state).toBeDefined();
+  });
+});
+
+describe('Shawarmoly Mini-Game Showdowns over WebSocket RoomManager', () => {
+  const makeFakeWs = () => {
+    const sent: ServerMessage[] = [];
+    const ws = {
+      readyState: 1,
+      OPEN: 1,
+      send: (data: string) => {
+        sent.push(JSON.parse(data) as ServerMessage);
+      },
+    } as unknown as import('ws').WebSocket;
+    return {
+      ws,
+      sent,
+      lastErr: () => [...sent].reverse().find((m) => m.type === 'error'),
+      joined: () =>
+        [...sent].reverse().find((m) => m.type === 'joined') as Extract<
+          ServerMessage,
+          { type: 'joined' }
+        >,
+    };
+  };
+
+  const makeMinigame = (
+    challengerId: string,
+    opponentId: string,
+    endsAt: number,
+  ): MinigameState => ({
+    id: 'mg-test-1',
+    gameId: 'spit-carve',
+    tileIndex: 3,
+    challengerId,
+    opponentId,
+    stake: 100,
+    seed: 7,
+    startedAt: Date.now(),
+    endsAt,
+    scores: {},
+    movement: { steps: 0, diceTotal: 3, lapsBefore: 0, collectGo: true, stealOnPass: true },
+  });
+
+  it('toggles minigamesEnabled, accepts score submissions, and resolves timed-out human duels via timer', async () => {
+    const rm = new RoomManager({ botDelayMs: 20, emptyRoomGraceMs: 500, auctionDurationMs: 25 });
+    const c1 = makeFakeWs();
+    const c2 = makeFakeWs();
+    rm.handleMessage(c1.ws, {
+      type: 'createRoom',
+      playerName: 'Host',
+      settings: { roguelikeMode: false },
+    });
+    const code = c1.joined().roomCode;
+    const hostId = c1.joined().playerId;
+    const hostToken = c1.joined().reconnectToken;
+    expect(rm.getRoomState(code)!.settings.minigamesEnabled).toBe(true);
+    rm.handleMessage(c2.ws, { type: 'joinRoom', roomCode: code, playerName: 'Guest' });
+    const guestId = c2.joined().playerId;
+
+    rm.handleMessage(c1.ws, { type: 'updateSettings', settings: { minigamesEnabled: false } });
+    expect(rm.getRoomState(code)!.settings.minigamesEnabled).toBe(false);
+    rm.handleMessage(c1.ws, { type: 'updateSettings', settings: { minigamesEnabled: true } });
+    expect(rm.getRoomState(code)!.settings.minigamesEnabled).toBe(true);
+
+    rm.handleMessage(c1.ws, { type: 'startGame' });
+    let state = rm.getRoomState(code)!;
+    expect(state.status).toBe('playing');
+
+    // Score submission with no active mini-game -> error
+    rm.handleMessage(c1.ws, { type: 'submitMinigameScore', minigameId: 'mg-test-1', score: 10 });
+    expect(c1.lastErr()).toBeDefined();
+
+    // Both human duelists submit -> finalizes immediately
+    state.phase = 'minigame';
+    state.minigame = makeMinigame(hostId, guestId, Date.now() + 60_000);
+    rm.handleMessage(c1.ws, { type: 'submitMinigameScore', minigameId: 'wrong', score: 10 });
+    expect(rm.getRoomState(code)!.phase).toBe('minigame');
+    rm.handleMessage(c1.ws, { type: 'submitMinigameScore', minigameId: 'mg-test-1', score: 90 });
+    expect(rm.getRoomState(code)!.minigame!.scores[hostId]).toBe(90);
+    rm.handleMessage(c2.ws, { type: 'submitMinigameScore', minigameId: 'mg-test-1', score: 10 });
+    state = rm.getRoomState(code)!;
+    expect(state.phase).toBe('postRoll');
+    expect(state.minigame).toBeNull();
+    expect(state.lastMinigameResult?.winnerId).toBe(hostId);
+    const lastState = [...c2.sent].reverse().find((m) => m.type === 'state') as Extract<
+      ServerMessage,
+      { type: 'state' }
+    >;
+    expect(lastState.events?.some((e) => e.type === 'minigameFinished')).toBe(true);
+
+    // Timed-out duel: reconnect schedules the minigame timer, which resolves after the grace period
+    state.phase = 'minigame';
+    state.minigame = makeMinigame(hostId, guestId, Date.now() - 7000);
+    rm.handleMessage(c1.ws, {
+      type: 'joinRoom',
+      roomCode: code,
+      playerName: 'Host',
+      reconnectToken: hostToken,
+    });
+    await new Promise((r) => setTimeout(r, 90));
+    state = rm.getRoomState(code)!;
+    expect(state.phase).toBe('postRoll');
+    expect(state.minigame).toBeNull();
+    expect(state.lastMinigameResult?.scores).toEqual({ [hostId]: 0, [guestId]: 0 });
+    expect(state.lastMinigameResult?.winnerId).toBeNull();
+
+    rm.dispose();
+  });
+
+  it('lets bots submit scores and resolves bot-vs-bot duels automatically', async () => {
+    const rm = new RoomManager({ botDelayMs: 20, emptyRoomGraceMs: 500, auctionDurationMs: 25 });
+    const c1 = makeFakeWs();
+    rm.handleMessage(c1.ws, {
+      type: 'createRoom',
+      playerName: 'Host',
+      settings: { roguelikeMode: false },
+    });
+    const code = c1.joined().roomCode;
+    const hostId = c1.joined().playerId;
+    const hostToken = c1.joined().reconnectToken;
+    rm.handleMessage(c1.ws, { type: 'addBot', name: 'Bot One' });
+    rm.handleMessage(c1.ws, { type: 'addBot', name: 'Bot Two' });
+    rm.handleMessage(c1.ws, { type: 'startGame' });
+
+    let state = rm.getRoomState(code)!;
+    const [bot1, bot2] = state.players.filter((p) => p.isBot).map((p) => p.id) as [string, string];
+
+    // Bot vs bot: bot timers resolve the duel on their own
+    state.phase = 'minigame';
+    state.minigame = makeMinigame(bot1, bot2, Date.now() + 60_000);
+    rm.handleMessage(c1.ws, {
+      type: 'joinRoom',
+      roomCode: code,
+      playerName: 'Host',
+      reconnectToken: hostToken,
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    state = rm.getRoomState(code)!;
+    expect(state.minigame).toBeNull();
+    expect(state.lastMinigameResult).not.toBeNull();
+    expect(state.lastMinigameResult?.challengerId).toBe(bot1);
+
+    // Human vs bot: bot submits its score on its own, duel waits for the human
+    state.phase = 'minigame';
+    state.minigame = makeMinigame(hostId, bot1, Date.now() + 60_000);
+    rm.handleMessage(c1.ws, {
+      type: 'joinRoom',
+      roomCode: code,
+      playerName: 'Host',
+      reconnectToken: hostToken,
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    state = rm.getRoomState(code)!;
+    expect(state.phase).toBe('minigame');
+    expect(state.minigame!.scores[bot1]).toBeDefined();
+    expect(state.minigame!.scores[hostId]).toBeUndefined();
+
+    // Spectator bot (not dueling) gets no action while a duel is running
+    state.minigame = makeMinigame(hostId, bot1, Date.now() + 60_000);
+    state.minigame.scores[bot1] = 5;
+    rm.handleMessage(c1.ws, {
+      type: 'joinRoom',
+      roomCode: code,
+      playerName: 'Host',
+      reconnectToken: hostToken,
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(rm.getRoomState(code)!.phase).toBe('minigame');
+
+    rm.handleMessage(c1.ws, { type: 'submitMinigameScore', minigameId: 'mg-test-1', score: 100 });
+    state = rm.getRoomState(code)!;
+    expect(state.phase).toBe('postRoll');
+    expect(state.lastMinigameResult?.winnerId).toBe(hostId);
+
+    rm.dispose();
   });
 });

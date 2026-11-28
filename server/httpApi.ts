@@ -29,14 +29,21 @@ import {
   rerollBoons,
   rerollDice,
   resolveExpiredAuction,
+  resolveExpiredMinigame,
   respondTrade,
   rollDice,
   sellUpgrade,
   startGame,
+  submitMinigameScore,
   unmortgageProperty,
   useJailCard,
 } from './gameEngine.js';
-import { type StoredRoomRecord, type VersionedEvent, getRoomStore } from './store.js';
+import {
+  type RoomStore,
+  type StoredRoomRecord,
+  type VersionedEvent,
+  getRoomStore,
+} from './store.js';
 
 const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_STORED_EVENTS = 80;
@@ -58,6 +65,28 @@ interface ActionRequestBody {
   playerId?: string;
   reconnectToken?: string;
   message?: ClientMessage;
+}
+
+const ROOM_WRITE_CONFLICT = new Error('Room changed during write');
+
+async function saveRoom(
+  store: RoomStore,
+  roomCode: string,
+  record: StoredRoomRecord,
+): Promise<void> {
+  if (!(await store.set(roomCode, record, true))) throw ROOM_WRITE_CONFLICT;
+}
+
+async function retryRoomWrites(res: ServerResponse, action: () => Promise<void>): Promise<void> {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      await action();
+      return;
+    } catch (err) {
+      if (err !== ROOM_WRITE_CONFLICT) throw err;
+    }
+  }
+  sendJson(res, 409, { ok: false, error: 'Room changed; try again' });
 }
 
 function setCorsHeaders(res: ServerResponse): void {
@@ -217,6 +246,9 @@ function applyLobbyOrEngineAction(
       if (typeof incoming.roguelikeMode === 'boolean') {
         state.settings.roguelikeMode = incoming.roguelikeMode;
       }
+      if (typeof incoming.minigamesEnabled === 'boolean') {
+        state.settings.minigamesEnabled = incoming.minigamesEnabled;
+      }
       return { state, events: [] };
     }
 
@@ -259,7 +291,7 @@ function applyLobbyOrEngineAction(
     case 'startGame':
       return startGame(state, playerId);
     case 'rollDice':
-      return rollDice(state, playerId);
+      return rollDice(state, playerId, undefined, undefined, undefined, now);
     case 'buyProperty':
       return buyProperty(state, playerId);
     case 'declineProperty':
@@ -296,6 +328,8 @@ function applyLobbyOrEngineAction(
       return rerollBoons(state, playerId);
     case 'rerollDice':
       return rerollDice(state, playerId);
+    case 'submitMinigameScore':
+      return submitMinigameScore(state, playerId, msg.minigameId, msg.score, now);
     default:
       return { state, events: [], error: `Unsupported action: ${(msg as { type?: string }).type}` };
   }
@@ -333,6 +367,18 @@ function findPendingBotAction(state: GameState): { botId: string; action: Client
     return null;
   }
 
+  if (state.phase === 'minigame' && state.minigame) {
+    const mg = state.minigame;
+    for (const duelistId of [mg.challengerId, mg.opponentId]) {
+      const p = state.players.find((pl) => pl.id === duelistId && pl.isBot && !pl.bankrupt);
+      if (p) {
+        const action = chooseBotAction(state, p.id);
+        if (action) return { botId: p.id, action };
+      }
+    }
+    return null;
+  }
+
   const current = getCurrentPlayer(state);
   if (current?.isBot && !current.bankrupt) {
     const action = chooseBotAction(state, current.id);
@@ -342,7 +388,7 @@ function findPendingBotAction(state: GameState): { botId: string; action: Client
   return null;
 }
 
-function resolveExpiredAuctionIfNeeded(
+function resolveExpiredTimersIfNeeded(
   record: StoredRoomRecord,
   now: number,
 ): { changed: boolean; events: GameEvent[]; versionedEvents: VersionedEvent[] } {
@@ -362,6 +408,24 @@ function resolveExpiredAuctionIfNeeded(
       events: res.events,
       versionedEvents: tagEvents(record.version, res.events),
     };
+  }
+  if (
+    record.state.status === 'playing' &&
+    record.state.phase === 'minigame' &&
+    record.state.minigame
+  ) {
+    const res = resolveExpiredMinigame(record.state, now);
+    if (!res.error) {
+      record.state = res.state;
+      record.version += 1;
+      record.events = appendEvents(record.events, record.version, res.events);
+      record.updatedAt = now;
+      return {
+        changed: true,
+        events: res.events,
+        versionedEvents: tagEvents(record.version, res.events),
+      };
+    }
   }
   return { changed: false, events: [], versionedEvents: [] };
 }
@@ -388,6 +452,15 @@ async function handleAction(
     return;
   }
 
+  await retryRoomWrites(res, () => applyActionRequest(res, body, msg, botDelayMs));
+}
+
+async function applyActionRequest(
+  res: ServerResponse,
+  body: ActionRequestBody,
+  msg: ClientMessage,
+  botDelayMs: number,
+): Promise<void> {
   const store = getRoomStore();
   const now = Date.now();
 
@@ -448,7 +521,7 @@ async function handleAction(
         record.lastSeen[existingPlayer.id] = now;
         record.version += 1;
         record.updatedAt = now;
-        await store.set(roomCode, record);
+        await saveRoom(store, roomCode, record);
         sendJson(res, 200, {
           ok: true,
           joined: { roomCode, playerId: existingPlayer.id, reconnectToken: token },
@@ -484,7 +557,7 @@ async function handleAction(
     record.version += 1;
     record.updatedAt = now;
 
-    await store.set(roomCode, record);
+    await saveRoom(store, roomCode, record);
     sendJson(res, 200, {
       ok: true,
       joined: { roomCode, playerId, reconnectToken },
@@ -532,7 +605,7 @@ async function handleAction(
 
   if (msg.type === 'ping') {
     record.updatedAt = now;
-    await store.set(roomCode, record);
+    await saveRoom(store, roomCode, record);
     sendJson(res, 200, {
       ok: true,
       version: record.version,
@@ -544,7 +617,7 @@ async function handleAction(
     return;
   }
 
-  const expired = resolveExpiredAuctionIfNeeded(record, now);
+  const expired = resolveExpiredTimersIfNeeded(record, now);
 
   if (msg.type === 'leaveRoom') {
     delete record.reconnectTokens[reconnectToken];
@@ -572,7 +645,7 @@ async function handleAction(
         }
       }
     } else {
-      player.connected = false;
+      record.state.players.find((p) => p.id === playerId)!.connected = false;
       const anyConnectedHuman = record.state.players.some((p) => !p.isBot && p.connected);
       if (!anyConnectedHuman && record.state.status === 'finished') {
         await store.delete(roomCode);
@@ -590,7 +663,7 @@ async function handleAction(
 
     record.version += 1;
     record.updatedAt = now;
-    await store.set(roomCode, record);
+    await saveRoom(store, roomCode, record);
     sendJson(res, 200, {
       ok: true,
       left: true,
@@ -604,9 +677,7 @@ async function handleAction(
 
   const result = applyLobbyOrEngineAction(record.state, playerId, msg, now);
   if (result.error) {
-    if (expired.changed) {
-      await store.set(roomCode, record);
-    }
+    if (expired.changed) await saveRoom(store, roomCode, record);
     sendJson(res, 400, { ok: false, error: result.error });
     return;
   }
@@ -617,7 +688,7 @@ async function handleAction(
   record.nextBotActionAt = now + botDelayMs;
   record.updatedAt = now;
 
-  await store.set(roomCode, record);
+  await saveRoom(store, roomCode, record);
   const actionVersioned = tagEvents(record.version, result.events);
   sendJson(res, 200, {
     ok: true,
@@ -678,7 +749,7 @@ async function handleGetState(url: URL, res: ServerResponse, botDelayMs: number)
     record.version += 1;
   }
 
-  const expired = resolveExpiredAuctionIfNeeded(record, now);
+  const expired = resolveExpiredTimersIfNeeded(record, now);
   if (expired.changed) {
     record.nextBotActionAt = now + botDelayMs;
   }
@@ -707,7 +778,7 @@ async function handleGetState(url: URL, res: ServerResponse, botDelayMs: number)
 
   if (stateMutated || expired.changed || lastSeenTouched) {
     record.updatedAt = now;
-    await store.set(roomCode, record);
+    await saveRoom(store, roomCode, record);
   }
 
   if (record.version <= since) {
@@ -791,7 +862,7 @@ export async function handleApiRequest(
     }
 
     if (req.method === 'GET' && pathname === '/api/state') {
-      await handleGetState(url, res, botDelayMs);
+      await retryRoomWrites(res, () => handleGetState(url, res, botDelayMs));
       return true;
     }
 

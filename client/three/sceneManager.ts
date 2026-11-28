@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { CURRENCY_SYMBOL, JAIL_TILE_INDEX, PASS_GO_BONUS } from '../../shared/constants';
+import { CURRENCY_SYMBOL, JAIL_TILE_INDEX } from '../../shared/constants';
 import type { GameEvent, GameState } from '../../shared/types';
 import { ShawarmolyBoard, TILE_TOP_Y, getTileWorldTransform } from './boardMesh';
 import { createFloatingTextTexture } from './materials';
@@ -450,25 +450,13 @@ export class ShawarmolyScene {
 
     const popupsToHandle: Array<{ tileIndex: number; text: string; color: string }> = [];
     if (events) {
-      const hasJailed = events.some((ev) => ev.type === 'jailed');
       for (const ev of events) {
-        if (
-          ev.type === 'playerMoved' &&
-          !hasJailed &&
-          ev.fromTile !== undefined &&
-          ev.toTile !== undefined &&
-          ev.toTile < ev.fromTile
-        ) {
-          const backwardSteps = (ev.fromTile - ev.toTile + 40) % 40;
-          if (backwardSteps > 6 || ev.toTile === 0) {
-            const goAmount =
-              state.settings.doubleGoBonus && ev.toTile === 0 ? PASS_GO_BONUS * 2 : PASS_GO_BONUS;
-            popupsToHandle.push({
-              tileIndex: 0,
-              text: `+${CURRENCY_SYMBOL}${goAmount}`,
-              color: '#22c55e',
-            });
-          }
+        if (ev.type === 'playerMoved' && ev.amount !== undefined) {
+          popupsToHandle.push({
+            tileIndex: 0,
+            text: `+${CURRENCY_SYMBOL}${ev.amount}`,
+            color: '#22c55e',
+          });
         } else if (ev.type === 'propertyBought' && ev.tileIndex !== undefined) {
           const label =
             ev.amount !== undefined ? `BOUGHT! -${CURRENCY_SYMBOL}${ev.amount}` : 'BOUGHT!';
@@ -518,6 +506,18 @@ export class ShawarmolyScene {
             tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
             text: '⚡ FATED DASH!',
             color: '#06b6d4',
+          });
+        } else if (ev.type === 'minigameStarted') {
+          popupsToHandle.push({
+            tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
+            text: '⚔️ SHOWDOWN!',
+            color: '#f97316',
+          });
+        } else if (ev.type === 'minigameFinished') {
+          popupsToHandle.push({
+            tileIndex: ev.tileIndex ?? getPlayerTile(ev.playerId),
+            text: `🏆 +${CURRENCY_SYMBOL}${ev.amount ?? 0}!`,
+            color: '#facc15',
           });
         }
       }

@@ -5,6 +5,7 @@ import {
   BOT_NAMES,
   DEFAULT_STARTING_CASH,
   MAX_PLAYERS,
+  MINIGAME_SERVER_GRACE_MS,
   PIECE_CATALOG,
 } from '../shared/constants.js';
 import type {
@@ -35,10 +36,12 @@ import {
   rerollBoons,
   rerollDice,
   resolveExpiredAuction,
+  resolveExpiredMinigame,
   respondTrade,
   rollDice,
   sellUpgrade,
   startGame,
+  submitMinigameScore,
   unmortgageProperty,
   useJailCard,
 } from './gameEngine.js';
@@ -52,6 +55,7 @@ interface Room {
   reconnectTokens: Map<string, string>;
   playerTokens: Map<string, string>;
   auctionTimer: ReturnType<typeof setTimeout> | null;
+  minigameTimer: ReturnType<typeof setTimeout> | null;
   botTimer: ReturnType<typeof setTimeout> | null;
   cleanupTimer: ReturnType<typeof setTimeout> | null;
 }
@@ -189,6 +193,7 @@ export class RoomManager {
       reconnectTokens: new Map([[reconnectToken, playerId]]),
       playerTokens: new Map([[playerId, reconnectToken]]),
       auctionTimer: null,
+      minigameTimer: null,
       botTimer: null,
       cleanupTimer: null,
     };
@@ -435,6 +440,9 @@ export class RoomManager {
         if (typeof msg.settings.roguelikeMode === 'boolean') {
           room.state.settings.roguelikeMode = msg.settings.roguelikeMode;
         }
+        if (typeof msg.settings.minigamesEnabled === 'boolean') {
+          room.state.settings.minigamesEnabled = msg.settings.minigamesEnabled;
+        }
         this.broadcastState(room);
         return;
       }
@@ -568,6 +576,8 @@ export class RoomManager {
         return rerollBoons(state, playerId);
       case 'rerollDice':
         return rerollDice(state, playerId);
+      case 'submitMinigameScore':
+        return submitMinigameScore(state, playerId, msg.minigameId, msg.score);
       default:
         return null;
     }
@@ -575,7 +585,42 @@ export class RoomManager {
 
   private scheduleTimers(room: Room): void {
     this.scheduleAuctionTimer(room);
+    this.scheduleMinigameTimer(room);
     this.scheduleBotTimer(room);
+  }
+
+  private scheduleMinigameTimer(room: Room): void {
+    if (room.minigameTimer) {
+      clearTimeout(room.minigameTimer);
+      room.minigameTimer = null;
+    }
+    if (
+      this.disposed ||
+      room.state.status !== 'playing' ||
+      room.state.phase !== 'minigame' ||
+      !room.state.minigame
+    ) {
+      return;
+    }
+
+    const mg = room.state.minigame;
+    const challenger = room.state.players.find((p) => p.id === mg.challengerId);
+    const opponent = room.state.players.find((p) => p.id === mg.opponentId);
+    const bothBots = Boolean(challenger?.isBot && opponent?.isBot);
+    const delay = bothBots
+      ? 25
+      : Math.max(0, mg.endsAt + MINIGAME_SERVER_GRACE_MS - Date.now()) + 25;
+
+    room.minigameTimer = setTimeout(() => {
+      room.minigameTimer = null;
+      if (this.disposed || !this.rooms.has(room.code)) return;
+      const result = resolveExpiredMinigame(room.state, Date.now());
+      if (!result.error) {
+        room.state = result.state;
+        this.broadcastState(room, result.events);
+        this.scheduleTimers(room);
+      }
+    }, delay);
   }
 
   private scheduleAuctionTimer(room: Room): void {
@@ -645,6 +690,18 @@ export class RoomManager {
       if (chooser) {
         const action = chooseBotAction(state, chooser.id);
         if (action) return { botId: chooser.id, action };
+      }
+      return null;
+    }
+
+    if (state.phase === 'minigame' && state.minigame) {
+      const mg = state.minigame;
+      for (const duelistId of [mg.challengerId, mg.opponentId]) {
+        const p = state.players.find((pl) => pl.id === duelistId && pl.isBot && !pl.bankrupt);
+        if (p) {
+          const action = chooseBotAction(state, p.id);
+          if (action) return { botId: p.id, action };
+        }
       }
       return null;
     }
@@ -720,6 +777,10 @@ export class RoomManager {
     if (room.auctionTimer) {
       clearTimeout(room.auctionTimer);
       room.auctionTimer = null;
+    }
+    if (room.minigameTimer) {
+      clearTimeout(room.minigameTimer);
+      room.minigameTimer = null;
     }
     if (room.botTimer) {
       clearTimeout(room.botTimer);

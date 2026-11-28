@@ -2,7 +2,7 @@ import type { ColorGroup, PieceDefinition } from './types.js';
 
 // Bump whenever GameState, PlayerState, PropertyState, or core rules change so
 // active Redis rooms and browser sessions reset cleanly instead of hitting stale schemas.
-export const GAME_SCHEMA_VERSION = 2;
+export const GAME_SCHEMA_VERSION = 4;
 
 export const CURRENCY_SYMBOL = '₪';
 
@@ -28,6 +28,14 @@ export const MAX_REROLL_TOKENS = 3;
 export const STARTING_REROLL_TOKENS = 1;
 export const BOON_REROLLS_PER_OFFER = 1;
 export const HEAT_RENT_STEP = 0.1;
+
+export const MINIGAME_BASE_STAKE = 100;
+export const MINIGAME_HEAT_STAKE_STEP = 20;
+export const MINIGAME_MAX_STAKE = 200;
+export const MINIGAME_TIE_BONUS = 40;
+export const MINIGAME_SERVER_GRACE_MS = 6000;
+// Time for the dice, board hops, and versus intro before the game clock needs to start.
+export const MINIGAME_START_BUFFER_MS = 8000;
 
 export const PIECE_CATALOG: readonly PieceDefinition[] = [
   { id: 'chef-hat', name: "Shani's Toque", color: '#ef4444', emoji: '👨‍🍳' },

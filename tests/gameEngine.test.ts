@@ -27,10 +27,12 @@ import {
   rerollBoons,
   rerollDice,
   resolveExpiredAuction,
+  resolveExpiredMinigame,
   respondTrade,
   rollDice,
   sellUpgrade,
   startGame,
+  submitMinigameScore,
   trySettleDebt,
   unmortgageProperty,
   useJailCard,
@@ -54,6 +56,11 @@ import {
   JAIL_TILE_INDEX,
   MAX_PLAYERS,
   MAX_REROLL_TOKENS,
+  MINIGAME_BASE_STAKE,
+  MINIGAME_MAX_STAKE,
+  MINIGAME_SERVER_GRACE_MS,
+  MINIGAME_START_BUFFER_MS,
+  MINIGAME_TIE_BONUS,
   MIN_PLAYERS,
   PASS_GO_BONUS,
   PIECE_CATALOG,
@@ -66,7 +73,11 @@ function setupPlayingGame(
   startingCash = DEFAULT_STARTING_CASH,
   roguelikeMode = false,
 ): GameState {
-  const state = createInitialGameState('TEST', 'p1', { startingCash, roguelikeMode });
+  const state = createInitialGameState('TEST', 'p1', {
+    startingCash,
+    roguelikeMode,
+    minigamesEnabled: false,
+  });
   for (let i = 0; i < playerCount; i++) {
     const piece = PIECE_CATALOG[i]!.id as PieceId;
     state.players.push(createPlayer(`p${i + 1}`, `Chef ${i + 1}`, piece, false));
@@ -1290,6 +1301,7 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
     let state = setupPlayingGame(2, DEFAULT_STARTING_CASH, true);
     const [p1, p2] = getOrderedIds(state) as [string, string];
     state = chooseBoon(state, p1, state.pendingBoon!.choices[0]!.id).state;
+    state.activeMutator = null; // keep cash assertions independent of random mutators
 
     // Guards: wrong turn, wrong phase (preRoll), inJail, 0 tokens
     expect(rerollDice(state, p2).error).toBe('It is not your turn');
@@ -1604,5 +1616,427 @@ describe('Roguelike Mode: Shawarma Boons, Fated Dash & Hafla Heat', () => {
 
     state.pendingBoon!.choices = [];
     expect(chooseBotAction(state, activeBot)).toBeNull();
+  });
+});
+
+function setupDuelGame(botFlags: boolean[] = [false, false]): GameState {
+  const lobby = createInitialGameState('DUEL', 'a', {
+    roguelikeMode: false,
+    minigamesEnabled: true,
+  });
+  const ids = ['a', 'b', 'c', 'd'];
+  botFlags.forEach((isBot, i) => {
+    lobby.players.push(createPlayer(ids[i]!, `Chef ${ids[i]}`, PIECE_CATALOG[i]!.id, isBot));
+  });
+  const state = startGame(lobby, 'a').state;
+  state.turnOrder = ids.slice(0, botFlags.length);
+  state.currentTurnIndex = 0;
+  return state;
+}
+
+function startDuel(state: GameState, rivalTile = 3, dice: [number, number] = [1, 2]): GameState {
+  state.players.find((p) => p.id === 'a')!.position = 0;
+  state.players.find((p) => p.id === 'b')!.position = rivalTile;
+  const res = rollDice(state, 'a', dice, undefined, () => 0, 1000);
+  expect(res.error).toBeUndefined();
+  return res.state;
+}
+
+function cashOf(state: GameState, id: string): number {
+  return state.players.find((p) => p.id === id)!.cash;
+}
+
+describe('Shawarma Mini-Game Showdowns (Mario Party encounters)', () => {
+  it('initializes minigame defaults on create/start and enables mini-games by default', () => {
+    const lobby = createInitialGameState('MG', 'a');
+    expect(lobby.settings.minigamesEnabled).toBe(true);
+    expect(lobby.minigame).toBeNull();
+    expect(lobby.lastMinigameResult).toBeNull();
+    expect(
+      createInitialGameState('MG2', 'a', { minigamesEnabled: false }).settings.minigamesEnabled,
+    ).toBe(false);
+
+    lobby.minigame = {
+      id: 'stale',
+      gameId: 'spit-carve',
+      tileIndex: 1,
+      challengerId: 'a',
+      opponentId: 'b',
+      stake: 1,
+      seed: 1,
+      startedAt: 0,
+      endsAt: 1,
+      scores: {},
+      movement: { steps: 0, diceTotal: 3, lapsBefore: 0, collectGo: true, stealOnPass: true },
+    };
+    lobby.lastMinigameResult = {
+      id: 'old',
+      gameId: 'spit-carve',
+      tileIndex: 1,
+      challengerId: 'a',
+      opponentId: 'b',
+      scores: {},
+      winnerId: null,
+      stake: 1,
+      finishedAt: 0,
+      summary: 'old',
+    };
+    lobby.players.push(createPlayer('a', 'A', 'chef-hat', false));
+    lobby.players.push(createPlayer('b', 'B', 'pita-wrap', false));
+    const started = startGame(lobby, 'a').state;
+    expect(started.minigame).toBeNull();
+    expect(started.lastMinigameResult).toBeNull();
+  });
+
+  it('triggers a showdown when landing on a tile occupied by another chef', () => {
+    const state = setupDuelGame();
+    const next = startDuel(state, 3);
+    expect(next.phase).toBe('minigame');
+    const mg = next.minigame!;
+    expect(mg.gameId).toBe('spit-carve');
+    expect(mg.tileIndex).toBe(3);
+    expect(mg.challengerId).toBe('a');
+    expect(mg.opponentId).toBe('b');
+    expect(mg.stake).toBe(MINIGAME_BASE_STAKE);
+    expect(mg.seed).toBe(1);
+    expect(mg.startedAt).toBe(1000);
+    expect(mg.endsAt).toBe(1000 + 7500 + MINIGAME_START_BUFFER_MS);
+    expect(mg.scores).toEqual({});
+    expect(next.players.find((p) => p.id === 'a')!.position).toBe(3);
+    expect(next.pendingTileIndex).toBeNull();
+
+    const evState = setupDuelGame();
+    evState.players.find((p) => p.id === 'b')!.position = 3;
+    const res = rollDice(evState, 'a', [1, 2], undefined, () => 0, 1000);
+    const started = res.events.find((e) => e.type === 'minigameStarted');
+    expect(started?.playerId).toBe('a');
+    expect(started?.targetPlayerId).toBe('b');
+    expect(started?.tileIndex).toBe(3);
+    expect(started?.amount).toBe(MINIGAME_BASE_STAKE);
+    expect(started?.message).toContain('SHOWDOWN');
+  });
+
+  it('stops at each encounter in path order and resolves the landing only after both duels', () => {
+    const base = setupDuelGame([false, false, false]);
+    base.players.find((p) => p.id === 'c')!.position = 3;
+    const first = startDuel(base, 2);
+    const firstDuel = first.minigame!;
+    expect(firstDuel).toMatchObject({ tileIndex: 2, opponentId: 'b' });
+    expect(first.players.find((p) => p.id === 'a')!.position).toBe(2);
+    expect(first.lastCard).toBeNull(); // Passing Savta's Secret is not landing on it.
+    expect(endTurn(first, 'a').error).toBeDefined();
+    expect(declareBankruptcy(first, 'a').error).toBeDefined();
+    const offer = {
+      toPlayerId: 'b',
+      offeredCash: 10,
+      requestedCash: 0,
+      offeredProperties: [],
+      requestedProperties: [],
+      offeredJailCards: 0,
+      requestedJailCards: 0,
+    };
+    const trade = proposeTrade(base, 'a', offer).state.activeTrade!;
+    expect(proposeTrade(first, 'a', offer).error).toBe('Trading is paused during a showdown');
+    first.activeTrade = trade;
+    expect(respondTrade(first, 'b', trade.id, true).error).toBe(
+      'Trading is paused during a showdown',
+    );
+    expect(cancelTrade(first, 'a', trade.id).error).toBe('Trading is paused during a showdown');
+
+    const submitted = submitMinigameScore(first, 'a', firstDuel.id, 10, 2000).state;
+    const resumed = submitMinigameScore(submitted, 'b', firstDuel.id, 5, 2100, () => 0.75);
+    const second = resumed.state;
+    const secondDuel = second.minigame!;
+    expect(secondDuel).toMatchObject({ tileIndex: 3, opponentId: 'c', gameId: 'bamba-catch' });
+    expect(secondDuel.id).not.toBe(firstDuel.id);
+    expect(second.pendingTileIndex).toBeNull();
+    expect(resumed.events.map((e) => e.type)).toEqual([
+      'minigameFinished',
+      'playerMoved',
+      'minigameStarted',
+    ]);
+
+    const waiting = submitMinigameScore(second, 'c', secondDuel.id, 25, 2200).state;
+    const done = submitMinigameScore(waiting, 'a', secondDuel.id, 10, 2300).state;
+    expect(done.phase).toBe('awaitingBuyDecision');
+    expect(done.pendingTileIndex).toBe(3);
+    expect(done.lastMinigameResult?.winnerId).toBe('c');
+  });
+
+  it('pauses a backward card move before applying the destination tax', () => {
+    const base = setupDuelGame();
+    base.players.find((p) => p.id === 'a')!.position = 5;
+    base.players.find((p) => p.id === 'b')!.position = 4;
+    const card = CHANCE_CARDS.find((c) => c.effect.kind === 'moveRelative' && c.effect.delta < 0)!;
+    const result = rollDice(base, 'a', [1, 1], card, () => 0, 1000);
+    const duel = result.state.minigame!;
+    expect(duel.tileIndex).toBe(4);
+    expect(result.state.lastCard?.card.id).toBe(card.id);
+    const steps = result.events.filter((e) => e.type === 'playerMoved').map((e) => e.steps);
+    expect(steps).toEqual([2, -3]);
+    expect(cashOf(result.state, 'a')).toBe(cashOf(base, 'a'));
+    const waiting = submitMinigameScore(result.state, 'a', duel.id, 10, 2000).state;
+    const done = submitMinigameScore(waiting, 'b', duel.id, 5, 2100).state;
+    expect(done.phase).toBe('postRoll');
+    expect(done.players.find((p) => p.id === 'a')!.position).toBe(4);
+    expect(cashOf(done, 'a')).toBe(cashOf(base, 'a') + MINIGAME_BASE_STAKE - 200);
+  });
+
+  it('does not trigger when disabled, on the starting tile, or against jailed/bankrupt chefs', () => {
+    // Rival idling on the starting tile (leaving GO) never triggers
+    expect(startDuel(setupDuelGame(), 0).phase).toBe('awaitingBuyDecision');
+
+    const disabled = setupDuelGame();
+    disabled.settings.minigamesEnabled = false;
+    expect(startDuel(disabled, 3).phase).toBe('awaitingBuyDecision');
+
+    const jailedRival = setupDuelGame();
+    jailedRival.players.find((p) => p.id === 'b')!.inJail = true;
+    expect(startDuel(jailedRival, 3).minigame).toBeNull();
+
+    const bankruptRival = setupDuelGame();
+    bankruptRival.players.find((p) => p.id === 'b')!.bankrupt = true;
+    expect(startDuel(bankruptRival, 3).minigame).toBeNull();
+
+    // A showdown on Failed Health Audit resolves before the chef is sent to jail.
+    const toJail = setupDuelGame();
+    toJail.players.find((p) => p.id === 'a')!.position = 27;
+    toJail.players.find((p) => p.id === 'b')!.position = 30;
+    const jailedRes = rollDice(toJail, 'a', [1, 2], undefined, () => 0, 1000);
+    const waiting = submitMinigameScore(
+      jailedRes.state,
+      'a',
+      jailedRes.state.minigame!.id,
+      10,
+      2000,
+    );
+    const done = submitMinigameScore(waiting.state, 'b', waiting.state.minigame!.id, 5, 2100).state;
+    expect(done.players.find((p) => p.id === 'a')!.inJail).toBe(true);
+    expect(done.minigame).toBeNull();
+  });
+
+  it('scales stake with Hafla Heat (capped) and resumes a visit to jail', () => {
+    const heat = setupDuelGame();
+    heat.heatLevel = 4;
+    expect(startDuel(heat, 3).minigame!.stake).toBe(MINIGAME_BASE_STAKE + 60);
+
+    const capped = setupDuelGame();
+    capped.heatLevel = 40;
+    expect(startDuel(capped, 3).minigame!.stake).toBe(MINIGAME_MAX_STAKE);
+
+    // Just Visiting does not open a buy decision.
+    const post = setupDuelGame();
+    post.players.find((p) => p.id === 'a')!.position = 8;
+    post.players.find((p) => p.id === 'b')!.position = 10;
+    const postRes = rollDice(post, 'a', [1, 1], undefined, () => 0, 1000).state;
+    const id = postRes.minigame!.id;
+    const waiting = submitMinigameScore(postRes, 'a', id, 10, 2000).state;
+    expect(submitMinigameScore(waiting, 'b', id, 10, 2100).state.phase).toBe('postRoll');
+  });
+
+  it('validates submitMinigameScore, clamps scores, and resolves human-vs-human duels (challenger wins)', () => {
+    const lobby = createInitialGameState('X', 'a');
+    expect(submitMinigameScore(lobby, 'a', 'x', 10).error).toBe('No active mini-game showdown');
+
+    const idle = setupDuelGame([false, false, false]);
+    expect(submitMinigameScore(idle, 'a', 'x', 10).error).toBe('No active mini-game showdown');
+    idle.phase = 'minigame';
+    expect(submitMinigameScore(idle, 'a', 'x', 10).error).toBe('No active mini-game showdown');
+
+    const base = setupDuelGame([false, false, false]);
+    let state = startDuel(base, 3);
+    const mgId = state.minigame!.id;
+    expect(submitMinigameScore(state, 'a', 'wrong-id', 10).error).toBe('Mini-game ID mismatch');
+    expect(submitMinigameScore(state, 'c', mgId, 10).error).toBe(
+      'You are not dueling in this mini-game',
+    );
+
+    const cashA = cashOf(state, 'a');
+    const cashB = cashOf(state, 'b');
+    const first = submitMinigameScore(state, 'a', mgId, 99999, 2000);
+    expect(first.error).toBeUndefined();
+    expect(first.events).toEqual([]);
+    state = first.state;
+    expect(state.phase).toBe('minigame');
+    expect(state.minigame!.scores.a).toBe(120); // clamped to spit-carve maxScore
+    expect(submitMinigameScore(state, 'a', mgId, 5).error).toBe(
+      'You have already submitted your score',
+    );
+
+    const second = submitMinigameScore(state, 'b', mgId, 20, 2500);
+    expect(second.error).toBeUndefined();
+    state = second.state;
+    expect(state.minigame).toBeNull();
+    expect(state.phase).toBe('awaitingBuyDecision');
+    expect(state.pendingTileIndex).toBe(3);
+    expect(cashOf(state, 'a')).toBe(cashA + MINIGAME_BASE_STAKE);
+    expect(cashOf(state, 'b')).toBe(cashB - MINIGAME_BASE_STAKE);
+    expect(state.lastMinigameResult).toMatchObject({
+      id: mgId,
+      gameId: 'spit-carve',
+      winnerId: 'a',
+      stake: MINIGAME_BASE_STAKE,
+      finishedAt: 2500,
+      scores: { a: 120, b: 20 },
+    });
+    const finished = second.events.find((e) => e.type === 'minigameFinished')!;
+    expect(finished.playerId).toBe('a');
+    expect(finished.targetPlayerId).toBe('b');
+    expect(finished.amount).toBe(MINIGAME_BASE_STAKE);
+    expect(finished.message).toBe(state.lastMinigameResult!.summary);
+  });
+
+  it('lets the opponent win and has the bank cover stakes the loser cannot afford', () => {
+    let state = startDuel(setupDuelGame(), 3);
+    const mgId = state.minigame!.id;
+    state.players.find((p) => p.id === 'a')!.cash = 30;
+    const cashB = cashOf(state, 'b');
+
+    state = submitMinigameScore(state, 'b', mgId, 90, 2000).state;
+    state = submitMinigameScore(state, 'a', mgId, 10, 2100).state;
+    expect(state.lastMinigameResult!.winnerId).toBe('b');
+    expect(cashOf(state, 'a')).toBe(0);
+    expect(cashOf(state, 'b')).toBe(cashB + MINIGAME_BASE_STAKE); // bank covers the shortfall
+    expect(state.phase).toBe('awaitingBuyDecision');
+  });
+
+  it('awards the Hafla crowd bonus to both chefs on a tie', () => {
+    let state = startDuel(setupDuelGame(), 3);
+    const mgId = state.minigame!.id;
+    const cashA = cashOf(state, 'a');
+    const cashB = cashOf(state, 'b');
+    state = submitMinigameScore(state, 'a', mgId, 55, 2000).state;
+    const res = submitMinigameScore(state, 'b', mgId, 55, 2100);
+    state = res.state;
+    expect(state.lastMinigameResult!.winnerId).toBeNull();
+    expect(cashOf(state, 'a')).toBe(cashA + MINIGAME_TIE_BONUS);
+    expect(cashOf(state, 'b')).toBe(cashB + MINIGAME_TIE_BONUS);
+    const finished = res.events.find((e) => e.type === 'minigameFinished')!;
+    expect(finished.amount).toBe(MINIGAME_TIE_BONUS);
+    expect(finished.playerId).toBe('a');
+    expect(finished.targetPlayerId).toBe('b');
+  });
+
+  it('awards showdown winnings before collecting tax on the landing tile', () => {
+    const base = setupDuelGame();
+    base.players.find((p) => p.id === 'a')!.cash = 150;
+    let state = startDuel(base, 4, [1, 3]);
+    expect(state.debt).toBeNull();
+    expect(cashOf(state, 'a')).toBe(150);
+    const mgId = state.minigame!.id;
+
+    state = submitMinigameScore(state, 'a', mgId, 100, 2000).state;
+    state = submitMinigameScore(state, 'b', mgId, 1, 2100).state;
+    expect(state.debt).toBeNull();
+    expect(state.phase).toBe('postRoll');
+    expect(cashOf(state, 'a')).toBe(150 + MINIGAME_BASE_STAKE - 200);
+  });
+
+  it('auto-submits bot scores so human-vs-bot duels finish instantly', () => {
+    let state = startDuel(setupDuelGame([false, true]), 3);
+    const mgId = state.minigame!.id;
+    const res = submitMinigameScore(state, 'a', mgId, 100, 2000, () => 0); // bot scores 42
+    state = res.state;
+    expect(state.minigame).toBeNull();
+    expect(state.lastMinigameResult!.scores).toEqual({ a: 100, b: 42 });
+    expect(state.lastMinigameResult!.winnerId).toBe('a');
+
+    // Tie against bot's deterministic score
+    state = startDuel(setupDuelGame([false, true]), 3);
+    state = submitMinigameScore(state, 'a', state.minigame!.id, 42, 2000, () => 0).state;
+    expect(state.lastMinigameResult!.winnerId).toBeNull();
+
+    // Bot that already submitted is not overwritten
+    state = startDuel(setupDuelGame([false, true]), 3);
+    state.minigame!.scores.b = 7;
+    state = submitMinigameScore(state, 'a', state.minigame!.id, 8, 2000).state;
+    expect(state.lastMinigameResult!.scores).toEqual({ a: 8, b: 7 });
+
+    // Default now/rng parameters
+    const live = setupDuelGame([false, true]);
+    live.players.find((p) => p.id === 'b')!.position = 3;
+    state = rollDice(live, 'a', [1, 2]).state;
+    expect(submitMinigameScore(state, 'a', state.minigame!.id, 8).state.minigame).toBeNull();
+  });
+
+  it('resolveExpiredMinigame validates, waits for the grace period, and fills missing scores', () => {
+    const lobby = createInitialGameState('X', 'a');
+    expect(resolveExpiredMinigame(lobby).error).toBe('No active mini-game showdown');
+    const idle = setupDuelGame();
+    expect(resolveExpiredMinigame(idle).error).toBe('No active mini-game showdown');
+    idle.phase = 'minigame';
+    expect(resolveExpiredMinigame(idle).error).toBe('No active mini-game showdown');
+
+    // Humans: not expired until endsAt + grace
+    let state = startDuel(setupDuelGame(), 3);
+    const endsAt = state.minigame!.endsAt;
+    expect(resolveExpiredMinigame(state, endsAt + MINIGAME_SERVER_GRACE_MS - 1).error).toBe(
+      'Mini-game has not expired yet',
+    );
+
+    // Timed-out human gets 0
+    const afterSubmit = submitMinigameScore(state, 'a', state.minigame!.id, 30, 2000).state;
+    expect(
+      submitMinigameScore(
+        afterSubmit,
+        'b',
+        state.minigame!.id,
+        100,
+        endsAt + MINIGAME_SERVER_GRACE_MS,
+      ).error,
+    ).toBe('Mini-game has expired');
+    const timedOut = resolveExpiredMinigame(afterSubmit, endsAt + MINIGAME_SERVER_GRACE_MS);
+    expect(timedOut.error).toBeUndefined();
+    expect(timedOut.state.lastMinigameResult!.scores).toEqual({ a: 30, b: 0 });
+    expect(timedOut.state.lastMinigameResult!.winnerId).toBe('a');
+    expect(timedOut.state.phase).toBe('awaitingBuyDecision');
+
+    // Both humans absent -> 0 vs 0 tie
+    const tied = resolveExpiredMinigame(state, endsAt + MINIGAME_SERVER_GRACE_MS);
+    expect(tied.state.lastMinigameResult!.winnerId).toBeNull();
+    expect(tied.state.lastMinigameResult!.scores).toEqual({ a: 0, b: 0 });
+
+    // Human vs bot: bot fills its score, human gets 0
+    state = startDuel(setupDuelGame([false, true]), 3);
+    const mixed = resolveExpiredMinigame(
+      state,
+      state.minigame!.endsAt + MINIGAME_SERVER_GRACE_MS,
+      () => 0,
+    );
+    expect(mixed.state.lastMinigameResult!.scores).toEqual({ a: 0, b: 42 });
+    expect(mixed.state.lastMinigameResult!.winnerId).toBe('b');
+
+    // Bot vs bot resolves immediately (no grace), keeps pre-submitted scores
+    state = startDuel(setupDuelGame([true, true]), 3);
+    state.minigame!.scores.a = 11;
+    const bots = resolveExpiredMinigame(state, 1001, () => 0);
+    expect(bots.error).toBeUndefined();
+    expect(bots.state.lastMinigameResult!.scores).toEqual({ a: 11, b: 42 });
+    expect(bots.state.phase).toBe('awaitingBuyDecision');
+
+    // Default now/rng parameters
+    state = startDuel(setupDuelGame([true, true]), 3);
+    expect(resolveExpiredMinigame(state).state.minigame).toBeNull();
+  });
+
+  it('chooseBotAction submits a mini-game score for duelling bots only', () => {
+    let state = startDuel(setupDuelGame([true, true, true]), 3);
+    const mg = state.minigame!;
+    const action = chooseBotAction(state, 'a');
+    expect(action).toMatchObject({ type: 'submitMinigameScore', minigameId: mg.id });
+    expect(chooseBotAction(state, 'b')).toMatchObject({
+      type: 'submitMinigameScore',
+      minigameId: mg.id,
+    });
+    expect(chooseBotAction(state, 'c')).toBeNull(); // spectator
+    state.minigame!.scores.a = 10;
+    expect(chooseBotAction(state, 'a')).toBeNull(); // already submitted
+    expect(chooseBotAction(state, 'b')).not.toBeNull();
+
+    // The returned action is accepted by the engine
+    const submitted = chooseBotAction(state, 'b');
+    if (submitted?.type !== 'submitMinigameScore') throw new Error('Expected submit action');
+    state = submitMinigameScore(state, 'b', submitted.minigameId, submitted.score, 2000).state;
+    expect(state.minigame).toBeNull();
   });
 });

@@ -8,6 +8,7 @@ export interface VersionedEvent {
 
 export interface StoredRoomRecord {
   schemaVersion?: number;
+  revision?: string;
   state: GameState;
   version: number;
   events: VersionedEvent[]; // capped to last 80
@@ -20,7 +21,7 @@ export interface StoredRoomRecord {
 export interface RoomStore {
   readonly kind: 'redis' | 'memory';
   get(roomCode: string): Promise<StoredRoomRecord | null>;
-  set(roomCode: string, record: StoredRoomRecord): Promise<void>;
+  set(roomCode: string, record: StoredRoomRecord, onlyIfUnchanged?: boolean): Promise<boolean>;
   delete(roomCode: string): Promise<void>;
   count(): Promise<number>;
 }
@@ -29,6 +30,14 @@ const ROOM_PREFIX = `shawarmoly:v${GAME_SCHEMA_VERSION}:room:`;
 const MEMORY_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 const REDIS_TTL_SECONDS = 6 * 60 * 60; // 6 hours
 const GLOBAL_STORE_KEY = '__shawarmolyMemoryRoomStore__';
+
+// Polls, bot actions, and simultaneous submissions can land on different Vercel instances.
+const WRITE_IF_UNCHANGED = `
+local raw = redis.call('GET', KEYS[1])
+if not raw or cjson.decode(raw).revision ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+return 1
+`;
 
 function normalizeCode(roomCode: string): string {
   return roomCode.trim().toUpperCase();
@@ -70,12 +79,20 @@ export class MemoryRoomStore implements RoomStore {
     return structuredClone(record);
   }
 
-  async set(roomCode: string, record: StoredRoomRecord): Promise<void> {
+  async set(roomCode: string, record: StoredRoomRecord, onlyIfUnchanged = false): Promise<boolean> {
     this.prune();
+    const key = normalizeCode(roomCode);
+    const current = this.rooms.get(key);
+    if (onlyIfUnchanged && (!current || current.revision !== record.revision)) return false;
     this.rooms.set(
-      normalizeCode(roomCode),
-      structuredClone({ ...record, schemaVersion: GAME_SCHEMA_VERSION }),
+      key,
+      structuredClone({
+        ...record,
+        schemaVersion: GAME_SCHEMA_VERSION,
+        revision: crypto.randomUUID(),
+      }),
     );
+    return true;
   }
 
   async delete(roomCode: string): Promise<void> {
@@ -137,10 +154,27 @@ export class UpstashRestRoomStore implements RoomStore {
     }
   }
 
-  async set(roomCode: string, record: StoredRoomRecord): Promise<void> {
+  async set(roomCode: string, record: StoredRoomRecord, onlyIfUnchanged = false): Promise<boolean> {
     const key = `${ROOM_PREFIX}${normalizeCode(roomCode)}`;
-    const versioned: StoredRoomRecord = { ...record, schemaVersion: GAME_SCHEMA_VERSION };
+    const versioned: StoredRoomRecord = {
+      ...record,
+      schemaVersion: GAME_SCHEMA_VERSION,
+      revision: crypto.randomUUID(),
+    };
+    if (onlyIfUnchanged) {
+      const updated = await this.command<number>([
+        'EVAL',
+        WRITE_IF_UNCHANGED,
+        1,
+        key,
+        record.revision ?? '',
+        JSON.stringify(versioned),
+        REDIS_TTL_SECONDS,
+      ]);
+      return updated === 1;
+    }
     await this.command(['SET', key, JSON.stringify(versioned), 'EX', REDIS_TTL_SECONDS]);
+    return true;
   }
 
   async delete(roomCode: string): Promise<void> {
