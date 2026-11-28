@@ -10,6 +10,7 @@ import {
 import { getMinigameDefinition } from '../../shared/minigames';
 import type { GameState, PlayerState } from '../../shared/types';
 import type { CameraPreset } from '../three/sceneManager';
+import { FullscreenPrompt } from './fullscreen';
 
 export interface AnimationHudStatus {
   phase: 'rolling' | 'moving';
@@ -32,6 +33,7 @@ export interface HudCallbacks {
   onOpenHelp(): void;
   onOpenRadio(): void;
   onCycleCamera(): void;
+  onToggleFullscreen(): void;
   onToggleMute(): void;
   onSelectPlayer(playerId: string): void;
   onCopyRoomCode(): void;
@@ -39,10 +41,10 @@ export interface HudCallbacks {
 }
 
 const CAMERA_LABELS: Record<CameraPreset, string> = {
-  isometric: '🎥 Iso',
-  follow: '🎥 Follow',
-  top: '🎥 Top',
-  plaza: '🎥 Spit',
+  isometric: 'Iso',
+  follow: 'Follow',
+  top: 'Top',
+  plaza: 'Spit',
 };
 
 function escapeHtml(text: string): string {
@@ -54,25 +56,35 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
+type HudPanel = 'menu' | 'players' | 'activity' | null;
+
+function actionLabel(desktop: string, compact: string): string {
+  return `<span class="hud-action-desktop">${desktop}</span><span class="hud-action-compact hud-mobile-control">${compact}</span>`;
+}
+
 export class HudView {
   private root: HTMLElement;
   private callbacks: HudCallbacks;
   private shellEl: HTMLElement | null = null;
   private toastStackEl: HTMLElement | null = null;
   private recentToasts = new Map<string, number>();
-  private menuOpen = false;
-  private activityOpen = false;
+  private panel: HudPanel = null;
 
   constructor(root: HTMLElement, callbacks: HudCallbacks) {
     this.root = root;
     this.callbacks = callbacks;
     this.root.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape' || (!this.menuOpen && !this.activityOpen)) return;
+      if (event.key !== 'Escape') return;
+      // Game-driven overlays must be resolved in-panel. Manual modals use #modal-backdrop.
+      const liveModal = document.querySelector(
+        '#modal-root:not(.is-hidden) .modal-backdrop:not(#modal-backdrop)',
+      );
+      if (!this.panel && !liveModal) return;
+      event.preventDefault();
       event.stopPropagation();
-      this.setMenuOpen(false);
-      this.setActivityOpen(false);
-      this.shellEl?.querySelector<HTMLButtonElement>('#hud-menu-toggle')?.focus();
+      this.closePanel();
     });
+    document.addEventListener('fullscreenchange', () => this.updateFullscreenLabel());
   }
 
   render(
@@ -91,7 +103,6 @@ export class HudView {
     if (!this.shellEl) return;
 
     const oldRail = this.shellEl.querySelector('.hud-players-rail');
-    const railScrollLeft = oldRail?.scrollLeft ?? 0;
     const railScrollTop = oldRail?.scrollTop ?? 0;
     const focused = this.shellEl.contains(document.activeElement) ? document.activeElement?.id : '';
 
@@ -106,18 +117,34 @@ export class HudView {
     const turnBannerInfo = animationStatus
       ? escapeHtml(animationStatus.message)
       : this.getTurnBannerText(state, playerId, currentPlayer, isMyTurn, inDebt);
+    const turnClasses = `${isMyTurn ? 'is-my-turn' : ''} ${inDebt ? 'is-debt' : ''}`;
+    const mobileTurnInfo = this.getMobileTurnText(
+      state,
+      playerId,
+      currentPlayer,
+      isMyTurn,
+      animationStatus,
+    );
 
-    const diceHtml =
-      animationStatus && animationStatus.phase === 'rolling' && !animationStatus.diceRevealed
+    const diceRolling = animationStatus?.phase === 'rolling' && !animationStatus.diceRevealed;
+    const visibleDice = diceRolling ? null : state.lastDice;
+    const diceHtml = diceRolling
+      ? `<div class="hud-pill hud-dice-pill">
+          <span>🎲 Rolling...</span>
+        </div>`
+      : visibleDice
         ? `<div class="hud-pill hud-dice-pill">
-            <span>🎲 Rolling...</span>
+            <span>🎲 ${visibleDice.die1} + ${visibleDice.die2} = ${visibleDice.total}</span>
+            ${visibleDice.isDoubles ? '<span class="badge badge-host">DOUBLES!</span>' : ''}
           </div>`
-        : state.lastDice
-          ? `<div class="hud-pill hud-dice-pill">
-              <span>🎲 ${state.lastDice.die1} + ${state.lastDice.die2} = ${state.lastDice.total}</span>
-              ${state.lastDice.isDoubles ? '<span class="badge badge-host">DOUBLES!</span>' : ''}
-            </div>`
-          : '';
+        : '';
+
+    const cash = me ? `${CURRENCY_SYMBOL}${me.cash.toLocaleString()}` : '';
+    const mobileCashHtml = !me
+      ? ''
+      : me.bankrupt
+        ? `<span class="hud-mobile-cash" id="hud-mobile-cash">${cash}</span>`
+        : `<button type="button" class="btn btn-cream btn-sm hud-mobile-cash" id="hud-mobile-cash" aria-label="Cash: ${cash}. Open empire.">${cash}</button>`;
 
     const potHtml = state.settings.freeParkingPot
       ? `<div class="hud-pill hud-pot-pill" title="Free Amba &amp; Chips Pot">
@@ -139,6 +166,14 @@ export class HudView {
           }
         </button>`
       : '';
+    const mobileMenuInfo = [
+      state.settings.freeParkingPot
+        ? `Amba pot ${CURRENCY_SYMBOL}${state.freeParkingPot.toLocaleString()}`
+        : '',
+      state.settings.roguelikeMode ? `Heat ${state.heatLevel}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
 
     // Group owned tiles per player
     const ownedByPlayer = new Map<string, number[]>();
@@ -233,18 +268,29 @@ export class HudView {
         : `<div class="log-line">Kitchen is open! Roll the dice to start grilling.</div>`;
 
     const myOwnedCount = me ? (ownedByPlayer.get(me.id)?.length ?? 0) : 0;
-    const dockButtonsHtml = this.buildDockButtons(
+    const canManage =
+      me &&
+      !me.bankrupt &&
+      state.status === 'playing' &&
+      state.phase !== 'minigame' &&
+      !animationStatus;
+    const tradeDisabled = state.phase === 'auction' || state.activeTrade !== null;
+    const dockTrayHtml = this.buildDockTray(
       state,
       me,
       isMyTurn,
       inDebt,
       myOwnedCount,
+      tradeDisabled,
       animationStatus,
     );
-    this.shellEl.classList.toggle('is-menu-open', this.menuOpen);
-    this.shellEl.classList.toggle('is-activity-open', this.activityOpen);
     this.shellEl.innerHTML = `
       <div class="hud-topbar">
+        <div class="hud-mobile-summary hud-mobile-control">
+          ${mobileCashHtml}
+          <span class="hud-mobile-turn ${turnClasses}" role="status"><span>${mobileTurnInfo}</span></span>
+          ${visibleDice ? `<span class="hud-mobile-dice" role="img" aria-label="Dice total: ${visibleDice.total}">🎲 ${visibleDice.total}</span>` : ''}
+        </div>
         <div class="hud-top-left">
           <button type="button" class="btn btn-cream btn-sm" id="hud-copy-room" title="Copy Room Code / Invite Link">
             <span class="hud-room-icon" aria-hidden="true">🏷️</span>
@@ -257,7 +303,7 @@ export class HudView {
         </div>
 
         <div class="hud-top-center">
-          <div class="hud-pill hud-turn-banner ${isMyTurn ? 'is-my-turn' : ''} ${inDebt ? 'is-debt' : ''}" role="status">
+          <div class="hud-pill hud-turn-banner ${turnClasses}" role="status">
             <span>${turnBannerInfo}</span>
           </div>
           ${diceHtml}
@@ -265,31 +311,50 @@ export class HudView {
 
         <div class="hud-top-right">
           <button type="button" class="btn btn-cream btn-sm" id="hud-camera" title="Cycle Camera (C)" aria-label="Cycle camera: ${CAMERA_LABELS[cameraPreset]}">
-            ${CAMERA_LABELS[cameraPreset]}
+            🎥 ${CAMERA_LABELS[cameraPreset]}
           </button>
-          <button type="button" class="btn btn-cream hud-mobile-control" id="hud-menu-toggle" aria-label="Table menu" aria-controls="hud-menu-panel" aria-expanded="${this.menuOpen}">☰</button>
+          <button type="button" class="btn btn-cream hud-mobile-control" id="hud-menu-toggle" aria-label="Table menu" aria-controls="hud-menu-panel">☰</button>
           <button type="button" class="hud-menu-scrim" id="hud-menu-dismiss" aria-hidden="true" tabindex="-1"></button>
           <div class="hud-menu-panel" id="hud-menu-panel">
-            <button type="button" class="btn btn-cream btn-sm hud-mobile-control" id="hud-activity">🧾 Activity</button>
-            <button type="button" class="btn btn-cream btn-sm hud-mobile-control" id="hud-radio">📻 Radio</button>
+            <button type="button" class="btn btn-cream btn-sm hud-mobile-control" id="hud-players" aria-controls="hud-roster-panel">Players</button>
+            <button type="button" class="btn btn-cream btn-sm hud-mobile-control" id="hud-activity" aria-controls="hud-activity-panel">Activity</button>
+            <button type="button" class="btn btn-cream btn-sm hud-mobile-control" id="hud-radio">Radio</button>
+            <button type="button" class="btn btn-cream btn-sm hud-mobile-control" id="hud-mobile-invite" title="Copy invite link">Invite ${escapeHtml(state.roomCode)}</button>
+            <button type="button" class="btn btn-cream btn-sm hud-mobile-control" id="hud-mobile-camera">Camera: ${CAMERA_LABELS[cameraPreset]}</button>
+            ${
+              canManage
+                ? `
+              <button type="button" class="btn btn-gold btn-sm hud-mobile-control" id="hud-mobile-empire">Empire</button>
+              ${state.settings.roguelikeMode ? '<button type="button" class="btn btn-boons btn-sm hud-mobile-control" id="hud-mobile-boons">Boons</button>' : ''}
+              <button type="button" class="btn btn-teal btn-sm hud-mobile-control" id="hud-mobile-trade" ${tradeDisabled ? 'disabled' : ''}>Trade</button>
+            `
+                : ''
+            }
+            ${FullscreenPrompt.isAvailable() ? '<button type="button" class="btn btn-cream btn-sm hud-mobile-control" id="hud-fullscreen">Fullscreen</button>' : ''}
             <button type="button" class="btn btn-cream btn-sm" id="hud-mute" title="Toggle Sound">
               ${muted ? '🔇 Muted' : '🔊 SFX'}
             </button>
             <button type="button" class="btn btn-gold btn-sm" id="hud-help" title="Rules & Controls" aria-label="Rules and controls">
-              ❓<span class="hud-mobile-control"> Rules &amp; Controls</span>
+              ❓<span class="hud-mobile-control"> Rules</span>
             </button>
             <button type="button" class="btn btn-paprika btn-sm" id="hud-leave" title="Leave Room" aria-label="Leave room">
-              🚪<span class="hud-mobile-control"> Leave Room</span>
+              🚪<span class="hud-mobile-control"> Leave</span>
             </button>
+            ${mobileMenuInfo ? `<div class="hud-mobile-menu-info hud-mobile-control">${mobileMenuInfo}</div>` : ''}
           </div>
         </div>
       </div>
 
       <div class="hud-middle">
         <div class="hud-left-column">
-          <span class="hud-rail-title">At the table</span>
-          <div class="hud-players-rail" role="group" aria-label="Chefs at the table">${playersHtml}</div>
-          <div class="hud-log-feed">
+          <div class="hud-roster-panel" id="hud-roster-panel">
+            <div class="hud-roster-head hud-mobile-control">
+              <strong>At the table</strong>
+              <button type="button" class="btn btn-cream" id="hud-players-close" aria-label="Close players">×</button>
+            </div>
+            <div class="hud-players-rail" role="group" aria-label="Chefs at the table">${playersHtml}</div>
+          </div>
+          <div class="hud-log-feed" id="hud-activity-panel">
             <div class="hud-activity-head">
               <strong>Kitchen activity</strong>
               <button type="button" class="btn btn-cream" id="hud-activity-close" aria-label="Close activity">×</button>
@@ -300,12 +365,14 @@ export class HudView {
       </div>
 
       <div class="hud-bottom-dock">
-        ${dockButtonsHtml ? `<div class="hud-dock-tray">${dockButtonsHtml}</div>` : ''}
+        ${dockTrayHtml}
       </div>
     `;
 
+    this.setPanel(this.panel);
+    this.updateFullscreenLabel();
     this.bindEvents(playerId);
-    this.shellEl.querySelector('.hud-players-rail')?.scrollTo(railScrollLeft, railScrollTop);
+    this.shellEl.querySelector('.hud-players-rail')?.scrollTo(0, railScrollTop);
     if (focused) {
       this.shellEl
         .querySelector<HTMLElement>(`#${CSS.escape(focused)}`)
@@ -350,8 +417,7 @@ export class HudView {
 
   hide(): void {
     this.root.classList.add('is-hidden');
-    this.menuOpen = false;
-    this.activityOpen = false;
+    this.setPanel(null);
     if (this.shellEl) {
       this.shellEl.innerHTML = '';
     }
@@ -440,17 +506,65 @@ export class HudView {
     return `🍳 ${name}'s turn (Turn #${state.turnNumber})`;
   }
 
-  private buildDockButtons(
+  private getMobileTurnText(
+    state: GameState,
+    playerId: string,
+    currentPlayer: PlayerState | null,
+    isMyTurn: boolean,
+    animationStatus?: AnimationHudStatus | null,
+  ): string {
+    const chef = escapeHtml(currentPlayer?.name ?? 'Chef');
+    if (animationStatus) {
+      const phase = animationStatus.phase === 'rolling' ? 'Rolling' : 'Moving';
+      return isMyTurn ? `You · ${phase}` : `${phase} · ${chef}`;
+    }
+    if (state.status === 'finished') {
+      const winner = state.players.find((p) => p.id === state.winnerId);
+      return winner ? `${escapeHtml(winner.name)} wins` : 'Match finished';
+    }
+    switch (state.phase) {
+      case 'minigame':
+        return 'Showdown';
+      case 'choosingBoon': {
+        if (state.pendingBoon?.playerId === playerId) return 'Choose a boon';
+        const chooser = state.players.find((p) => p.id === state.pendingBoon?.playerId);
+        return `Choosing boon · ${chooser ? escapeHtml(chooser.name) : chef}`;
+      }
+      case 'auction':
+        return state.auction
+          ? `Auction · ${escapeHtml(getTile(state.auction.tileIndex).shortName)}`
+          : 'Auction';
+      case 'debt': {
+        if (!state.debt) break;
+        const amount = `${CURRENCY_SYMBOL}${state.debt.amountOwed.toLocaleString()}`;
+        if (state.debt.playerId === playerId) return `You owe ${amount}`;
+        const debtor = state.players.find((p) => p.id === state.debt?.playerId);
+        return `${amount} debt · ${debtor ? escapeHtml(debtor.name) : chef}`;
+      }
+      case 'preRoll':
+        if (!isMyTurn) return `To roll · ${chef}`;
+        return currentPlayer?.inJail ? 'Your turn · Audit' : 'Your turn';
+      case 'awaitingBuyDecision':
+        if (!isMyTurn) return `Property decision · ${chef}`;
+        return state.pendingTileIndex === null
+          ? 'Buy or auction?'
+          : `Buy ${escapeHtml(getTile(state.pendingTileIndex).shortName)}?`;
+    }
+    return isMyTurn ? 'Your turn' : `${chef}'s turn`;
+  }
+
+  private buildDockTray(
     state: GameState,
     me: PlayerState | null,
     isMyTurn: boolean,
     inDebt: boolean,
     myOwnedCount: number,
+    tradeDisabled: boolean,
     animationStatus?: AnimationHudStatus | null,
   ): string {
     if (animationStatus) {
       const chipText = animationStatus.phase === 'rolling' ? '🎲 Rolling...' : '👟 Moving...';
-      return `<span class="badge badge-host hud-rolling-chip">${chipText}</span>`;
+      return `<div class="hud-dock-tray"><span class="badge badge-host hud-rolling-chip">${chipText}</span></div>`;
     }
 
     if (!me || me.bankrupt || state.status === 'finished' || state.phase === 'minigame') {
@@ -462,19 +576,19 @@ export class HudView {
     if (isMyTurn && state.phase === 'preRoll') {
       buttons.push(`
         <button type="button" class="btn btn-primary btn-lg" id="dock-roll">
-          🎲 ROLL DICE
+          ${actionLabel('🎲 ROLL DICE', 'Roll')}
         </button>
       `);
       if (me.inJail) {
         buttons.push(`
           <button type="button" class="btn btn-saffron" id="dock-bail" ${me.cash >= JAIL_BAIL ? '' : 'disabled'}>
-            💸 PAY BAIL (${CURRENCY_SYMBOL}${JAIL_BAIL})
+            ${actionLabel(`💸 PAY BAIL (${CURRENCY_SYMBOL}${JAIL_BAIL})`, `Pay bail ${CURRENCY_SYMBOL}${JAIL_BAIL}`)}
           </button>
         `);
         if (me.getOutOfJailCards > 0) {
           buttons.push(`
             <button type="button" class="btn btn-teal" id="dock-jail-card">
-              🃏 CLEAN AUDIT PASS (${me.getOutOfJailCards})
+              ${actionLabel(`🃏 CLEAN AUDIT PASS (${me.getOutOfJailCards})`, 'Use pass')}
             </button>
           `);
         }
@@ -486,12 +600,12 @@ export class HudView {
       const price = tile.price ?? 0;
       buttons.push(`
         <button type="button" class="btn btn-primary btn-lg" id="dock-buy" ${me.cash >= price ? '' : 'disabled'}>
-          🛒 BUY (${CURRENCY_SYMBOL}${price})
+          ${actionLabel(`🛒 BUY (${CURRENCY_SYMBOL}${price})`, `Buy ${CURRENCY_SYMBOL}${price}`)}
         </button>
       `);
       buttons.push(`
         <button type="button" class="btn btn-saffron btn-lg" id="dock-auction">
-          🔨 AUCTION
+          ${actionLabel('🔨 AUCTION', 'Auction')}
         </button>
       `);
     }
@@ -500,7 +614,7 @@ export class HudView {
       const hasBonusRoll = Boolean(state.lastDice?.isDoubles) && !me.inJail && me.doublesCount > 0;
       buttons.push(`
         <button type="button" class="btn ${hasBonusRoll ? 'btn-gold' : 'btn-primary'} btn-lg" id="dock-end-turn">
-          ${hasBonusRoll ? '🎲 ROLL DOUBLES AGAIN!' : '⏭️ END TURN'}
+          ${hasBonusRoll ? actionLabel('🎲 ROLL DOUBLES AGAIN!', 'Roll again') : actionLabel('⏭️ END TURN', 'End turn')}
         </button>
       `);
     }
@@ -514,14 +628,15 @@ export class HudView {
     ) {
       buttons.push(`
         <button type="button" class="btn btn-fated-dash btn-lg" id="dock-fated-dash" title="Spend 1 Fated Dash to reroll your dice!">
-          ⚡ FATED DASH (${me.rerollTokens})
+          ${actionLabel(`⚡ FATED DASH (${me.rerollTokens})`, `Dash ×${me.rerollTokens}`)}
         </button>
       `);
     }
+    const hasTurnActions = buttons.length > 0 || inDebt;
 
     buttons.push(`
       <button type="button" class="btn btn-gold" id="dock-empire">
-        🏪 EMPIRE (${myOwnedCount})
+        ${actionLabel(`🏪 EMPIRE (${myOwnedCount})`, 'Empire')}
       </button>
     `);
 
@@ -533,9 +648,8 @@ export class HudView {
       `);
     }
 
-    const canTrade = state.phase !== 'auction' && state.activeTrade === null;
     buttons.push(`
-      <button type="button" class="btn btn-teal" id="dock-trade" ${canTrade ? '' : 'disabled'}>
+      <button type="button" class="btn btn-teal" id="dock-trade" ${tradeDisabled ? 'disabled' : ''}>
         🤝 TRADE
       </button>
     `);
@@ -543,110 +657,97 @@ export class HudView {
     if (inDebt) {
       buttons.push(`
         <button type="button" class="btn btn-paprika btn-lg" id="dock-bankrupt">
-          🏳️ DECLARE BANKRUPTCY
+          ${actionLabel('🏳️ DECLARE BANKRUPTCY', 'Bankruptcy')}
         </button>
       `);
     }
 
-    return buttons.join('');
+    return `<div class="hud-dock-tray${hasTurnActions ? ' has-turn-actions' : ''}${inDebt ? ' is-debt' : ''}">${buttons.join('')}</div>`;
   }
 
-  private setMenuOpen(open: boolean): void {
-    this.menuOpen = open;
-    this.shellEl?.classList.toggle('is-menu-open', open);
-    this.shellEl?.querySelector('#hud-menu-toggle')?.setAttribute('aria-expanded', String(open));
-    if (open) this.setActivityOpen(false);
+  private updateFullscreenLabel(): void {
+    const button = this.shellEl?.querySelector('#hud-fullscreen');
+    if (button) button.textContent = document.fullscreenElement ? 'Exit fullscreen' : 'Fullscreen';
   }
 
-  private setActivityOpen(open: boolean): void {
-    this.activityOpen = open;
-    this.shellEl?.classList.toggle('is-activity-open', open);
+  private setPanel(panel: HudPanel): void {
+    this.panel = panel;
+    this.shellEl?.classList.toggle('is-menu-open', panel === 'menu');
+    this.shellEl?.classList.toggle('is-players-open', panel === 'players');
+    this.shellEl?.classList.toggle('is-activity-open', panel === 'activity');
+    this.shellEl
+      ?.querySelector('#hud-menu-toggle')
+      ?.setAttribute('aria-expanded', String(panel === 'menu'));
+  }
+
+  private closePanel(): void {
+    if (!this.panel) return;
+    this.setPanel(null);
+    this.shellEl
+      ?.querySelector<HTMLButtonElement>('#hud-menu-toggle')
+      ?.focus({ preventScroll: true });
   }
 
   private bindEvents(playerId: string): void {
-    if (!this.shellEl) return;
+    const shell = this.shellEl;
+    if (!shell) return;
 
-    this.shellEl.querySelector('#hud-copy-room')?.addEventListener('click', () => {
-      this.callbacks.onCopyRoomCode();
-    });
-    this.shellEl.querySelector('#hud-heat-pill')?.addEventListener('click', () => {
-      this.callbacks.onOpenBoons(playerId);
-    });
-    this.shellEl.querySelector('#hud-camera')?.addEventListener('click', () => {
-      this.callbacks.onCycleCamera();
-    });
-    this.shellEl.querySelector('#hud-menu-toggle')?.addEventListener('click', () => {
-      this.setMenuOpen(!this.menuOpen);
-    });
-    this.shellEl.querySelector('#hud-menu-dismiss')?.addEventListener('click', () => {
-      this.setMenuOpen(false);
-    });
-    this.shellEl.querySelector('#hud-activity')?.addEventListener('click', () => {
-      this.setMenuOpen(false);
-      this.setActivityOpen(true);
-      this.shellEl?.querySelector<HTMLButtonElement>('#hud-activity-close')?.focus();
-    });
-    this.shellEl.querySelector('#hud-activity-close')?.addEventListener('click', () => {
-      this.setActivityOpen(false);
-      this.shellEl?.querySelector<HTMLButtonElement>('#hud-menu-toggle')?.focus();
-    });
-    this.shellEl.querySelector('#hud-radio')?.addEventListener('click', () => {
-      this.setMenuOpen(false);
-      this.callbacks.onOpenRadio();
-    });
-    this.shellEl.querySelector('#hud-mute')?.addEventListener('click', () => {
-      this.setMenuOpen(false);
-      this.callbacks.onToggleMute();
-    });
-    this.shellEl.querySelector('#hud-help')?.addEventListener('click', () => {
-      this.setMenuOpen(false);
-      this.callbacks.onOpenHelp();
-    });
-    this.shellEl.querySelector('#hud-leave')?.addEventListener('click', () => {
-      this.callbacks.onLeaveRoom();
-    });
+    const onClick = (selector: string, action: () => void): void => {
+      for (const button of shell.querySelectorAll(selector)) {
+        button.addEventListener('click', action);
+      }
+    };
+    const onPanelAction = (selector: string, action: () => void): void => {
+      onClick(selector, () => {
+        this.closePanel();
+        action();
+      });
+    };
 
-    for (const btn of this.shellEl.querySelectorAll<HTMLButtonElement>(
-      '.player-row[data-player-id]',
-    )) {
-      btn.addEventListener('click', () => {
-        const pid = btn.dataset.playerId;
-        if (pid) this.callbacks.onSelectPlayer(pid);
+    onClick('#hud-menu-toggle', () => {
+      if (this.panel === 'menu') this.closePanel();
+      else this.setPanel('menu');
+    });
+    onClick('#hud-menu-dismiss, #hud-players-close, #hud-activity-close', () => this.closePanel());
+    onClick('#hud-players', () => {
+      this.setPanel('players');
+      shell.querySelector<HTMLButtonElement>('#hud-players-close')?.focus();
+    });
+    onClick('#hud-activity', () => {
+      this.setPanel('activity');
+      shell.querySelector<HTMLButtonElement>('#hud-activity-close')?.focus();
+    });
+    onPanelAction('#hud-copy-room, #hud-mobile-invite', () => this.callbacks.onCopyRoomCode());
+    onPanelAction('#hud-camera, #hud-mobile-camera', () => this.callbacks.onCycleCamera());
+    onPanelAction('#hud-radio', () => this.callbacks.onOpenRadio());
+    onPanelAction('#hud-fullscreen', () => this.callbacks.onToggleFullscreen());
+    onPanelAction('#hud-mute', () => this.callbacks.onToggleMute());
+    onPanelAction('#hud-help', () => this.callbacks.onOpenHelp());
+    onPanelAction('#hud-leave', () => this.callbacks.onLeaveRoom());
+
+    for (const button of shell.querySelectorAll<HTMLButtonElement>('.player-row[data-player-id]')) {
+      button.addEventListener('click', () => {
+        const targetId = button.dataset.playerId;
+        if (!targetId) return;
+        this.closePanel();
+        this.callbacks.onSelectPlayer(targetId);
       });
     }
 
-    this.shellEl.querySelector('#dock-roll')?.addEventListener('click', () => {
-      this.callbacks.onRollDice();
-    });
-    this.shellEl.querySelector('#dock-fated-dash')?.addEventListener('click', () => {
-      this.callbacks.onRerollDice();
-    });
-    this.shellEl.querySelector('#dock-bail')?.addEventListener('click', () => {
-      this.callbacks.onPayBail();
-    });
-    this.shellEl.querySelector('#dock-jail-card')?.addEventListener('click', () => {
-      this.callbacks.onUseJailCard();
-    });
-    this.shellEl.querySelector('#dock-buy')?.addEventListener('click', () => {
-      this.callbacks.onBuyProperty();
-    });
-    this.shellEl.querySelector('#dock-auction')?.addEventListener('click', () => {
-      this.callbacks.onDeclineProperty();
-    });
-    this.shellEl.querySelector('#dock-end-turn')?.addEventListener('click', () => {
-      this.callbacks.onEndTurn();
-    });
-    this.shellEl.querySelector('#dock-empire')?.addEventListener('click', () => {
-      this.callbacks.onOpenPortfolio();
-    });
-    this.shellEl.querySelector('#dock-boons')?.addEventListener('click', () => {
-      this.callbacks.onOpenBoons(playerId);
-    });
-    this.shellEl.querySelector('#dock-trade')?.addEventListener('click', () => {
-      this.callbacks.onOpenTrade();
-    });
-    this.shellEl.querySelector('#dock-bankrupt')?.addEventListener('click', () => {
-      this.callbacks.onDeclareBankruptcy();
-    });
+    onClick('#dock-roll', () => this.callbacks.onRollDice());
+    onClick('#dock-fated-dash', () => this.callbacks.onRerollDice());
+    onClick('#dock-bail', () => this.callbacks.onPayBail());
+    onClick('#dock-jail-card', () => this.callbacks.onUseJailCard());
+    onClick('#dock-buy', () => this.callbacks.onBuyProperty());
+    onClick('#dock-auction', () => this.callbacks.onDeclineProperty());
+    onClick('#dock-end-turn', () => this.callbacks.onEndTurn());
+    onPanelAction('button#hud-mobile-cash, #hud-mobile-empire, #dock-empire', () =>
+      this.callbacks.onOpenPortfolio(),
+    );
+    onPanelAction('#hud-heat-pill, #hud-mobile-boons, #dock-boons', () =>
+      this.callbacks.onOpenBoons(playerId),
+    );
+    onPanelAction('#hud-mobile-trade, #dock-trade', () => this.callbacks.onOpenTrade());
+    onClick('#dock-bankrupt', () => this.callbacks.onDeclareBankruptcy());
   }
 }

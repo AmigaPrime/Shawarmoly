@@ -1,4 +1,5 @@
 import './styles.css';
+import './fullscreen.css';
 import './mobile-board.css';
 import './mobile-overlays.css';
 
@@ -8,7 +9,8 @@ import type { GameEvent, GameSettings, GameState, PieceId, TradeOffer } from '..
 import { SoundEngine } from './audio';
 import { MizrahiRadio } from './music';
 import { GameNetwork } from './network';
-import { type CameraPreset, ShawarmolyScene } from './three/sceneManager';
+import { COMPACT_VIEWPORT, type CameraPreset, ShawarmolyScene } from './three/sceneManager';
+import { FullscreenPrompt } from './ui/fullscreen';
 import { type AnimationHudStatus, HudView } from './ui/hud';
 import { LobbyView } from './ui/lobby';
 import { ModalManager } from './ui/modals';
@@ -53,8 +55,9 @@ function bootstrap(): void {
   const hudRoot = document.getElementById('hud-root');
   const modalRoot = document.getElementById('modal-root');
   const radioRoot = document.getElementById('radio-root');
+  const fullscreenRoot = document.getElementById('fullscreen-root');
 
-  if (!sceneContainer || !lobbyRoot || !hudRoot || !modalRoot || !radioRoot) {
+  if (!sceneContainer || !lobbyRoot || !hudRoot || !modalRoot || !radioRoot || !fullscreenRoot) {
     throw new Error('Required root DOM containers are missing from index.html');
   }
 
@@ -62,6 +65,7 @@ function bootstrap(): void {
   let playerId: string | null = null;
   let cameraPreset: CameraPreset = 'isometric';
   const initialRoomCode = readInitialRoomCode();
+  const compactViewport = window.matchMedia(COMPACT_VIEWPORT);
 
   let animPhase: 'idle' | 'rolling' | 'moving' = 'idle';
   let diceRevealed = false;
@@ -94,7 +98,7 @@ function bootstrap(): void {
     onTileClick: (tileIndex) => {
       sound.playClick();
       scene.setSelectedTile(tileIndex);
-      scene.focusTile(tileIndex);
+      if (!compactViewport.matches) scene.focusTile(tileIndex);
       if (gameState && gameState.status !== 'lobby') {
         modals.openTileInspector(tileIndex);
       }
@@ -141,9 +145,12 @@ function bootstrap(): void {
       hud.render(gameState, playerId, sound.isMuted(), cameraPreset, getAnimationStatus());
       document.body.classList.add('is-playing');
       modals.syncState(gameState, playerId);
+      if (gameState.status === 'playing') fullscreen.showForGame(gameState.roomCode);
+      else fullscreen.hide();
     } else {
       document.body.classList.remove('is-playing');
       hud.hide();
+      fullscreen.hide();
       if (!gameState || gameState.status === 'lobby') {
         modals.closeAll();
       }
@@ -509,6 +516,10 @@ function bootstrap(): void {
     },
   });
 
+  const fullscreen = new FullscreenPrompt(fullscreenRoot, () => {
+    hud.showToast('Could not change fullscreen. You can keep playing in this window.', 'info');
+  });
+
   const hud = new HudView(hudRoot, {
     onRollDice: () => {
       sound.playClick();
@@ -565,6 +576,9 @@ function bootstrap(): void {
     onCycleCamera: () => {
       sound.playClick();
       cycleCamera();
+    },
+    onToggleFullscreen: () => {
+      fullscreen.toggle();
     },
     onToggleMute: () => {
       const muted = sound.toggleMute();
@@ -695,7 +709,7 @@ function bootstrap(): void {
       return;
     }
 
-    if (e.code === 'Escape') {
+    if (e.code === 'Escape' && !e.defaultPrevented) {
       modals.closeAll();
       scene.setSelectedTile(null);
     }

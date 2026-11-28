@@ -7,14 +7,14 @@ import { DiceController, PieceController } from './piecesAndDice';
 
 export type CameraPreset = 'isometric' | 'top' | 'follow' | 'plaza';
 
-const COMPACT_VIEWPORT =
+export const COMPACT_VIEWPORT =
   '(max-width: 700px), (orientation: landscape) and (max-height: 540px), (pointer: coarse) and (max-width: 1024px)';
 const BASE_CAMERA_FOV = 44;
 const BASE_HALF_FOV_TAN = Math.tan(THREE.MathUtils.degToRad(BASE_CAMERA_FOV / 2));
-// At the isometric radius and angle, the board's outer corners need these
-// minimum view slopes, including a little room for trim and pieces.
-const OVERVIEW_HALF_WIDTH_TAN = 0.72;
-const COMPACT_OVERVIEW_HALF_HEIGHT_TAN = 0.68;
+// Mobile's steeper overview fits the tile ring without reserving room for the tabletop trim.
+const COMPACT_OVERVIEW_HALF_WIDTH_TAN = 0.61;
+const COMPACT_OVERVIEW_HALF_HEIGHT_TAN = 0.56;
+const DESKTOP_OVERVIEW_HALF_WIDTH_TAN = 0.72;
 const TAP_SLOP_SQ = 6 * 6;
 
 export interface SceneCallbacks {
@@ -126,6 +126,7 @@ export class ShawarmolyScene {
 
     this.camera = new THREE.PerspectiveCamera(BASE_CAMERA_FOV, width / height, 0.5, 120);
     this.updateCameraLens(width, height);
+    this.setCameraPreset('isometric');
     this.updateCameraTransform(1);
 
     this.renderer = new THREE.WebGLRenderer({
@@ -230,11 +231,10 @@ export class ShawarmolyScene {
 
   private updateCameraLens(width: number, height: number): void {
     const aspect = width / height;
-    const halfFovTan = Math.max(
-      BASE_HALF_FOV_TAN,
-      OVERVIEW_HALF_WIDTH_TAN / aspect,
-      this.compactViewport.matches ? COMPACT_OVERVIEW_HALF_HEIGHT_TAN : 0,
-    );
+    const compact = this.compactViewport.matches;
+    const halfFovTan = compact
+      ? Math.max(COMPACT_OVERVIEW_HALF_HEIGHT_TAN, COMPACT_OVERVIEW_HALF_WIDTH_TAN / aspect)
+      : Math.max(BASE_HALF_FOV_TAN, DESKTOP_OVERVIEW_HALF_WIDTH_TAN / aspect);
     this.camera.aspect = aspect;
     this.camera.zoom = BASE_HALF_FOV_TAN / halfFovTan;
     this.camera.updateProjectionMatrix();
@@ -395,7 +395,11 @@ export class ShawarmolyScene {
     switch (preset) {
       case 'isometric':
         this.desiredTarget.set(0, 0.3, 0);
-        this.desiredSpherical.set(23.5, 0.84, 0.42);
+        if (this.compactViewport.matches) {
+          this.desiredSpherical.set(23.5, 0.52, 0.16);
+        } else {
+          this.desiredSpherical.set(23.5, 0.84, 0.42);
+        }
         break;
       case 'top':
         this.desiredTarget.set(0, 0.2, 0);

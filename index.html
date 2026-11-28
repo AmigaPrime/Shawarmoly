@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
     <title>SHAWARMOLY: Shawarma Wars — Israel 90s 3D Tycoon</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -12,24 +13,19 @@
     />
   </head>
   <body>
-    <div id="table-root">
-      <div id="scene-container"></div>
-      <div id="hud-root"></div>
-      <div class="board-tools" aria-label="Board camera controls" role="group">
-        <div class="board-hint">
-          <strong>THE SHAWARMA TABLE</strong>
-          <span>Tap a tile · Drag to orbit</span>
-        </div>
-        <div class="board-camera-buttons">
-          <button type="button" id="board-zoom-out" aria-label="Zoom out">−</button>
-          <button type="button" id="board-zoom-in" aria-label="Zoom in">+</button>
-          <button type="button" id="board-center" aria-label="Center board">◎</button>
-        </div>
+    <div id="scene-container"></div>
+    <div id="hud-root"></div>
+    <div class="board-tools" aria-label="Board camera controls" role="group">
+      <div class="board-camera-buttons">
+        <button type="button" id="board-zoom-out" aria-label="Zoom out">−</button>
+        <button type="button" id="board-zoom-in" aria-label="Zoom in">+</button>
+        <button type="button" id="board-center" aria-label="Center board">◎</button>
       </div>
     </div>
     <div id="lobby-root"></div>
     <div id="modal-root"></div>
     <div id="radio-root"></div>
+    <div id="fullscreen-root"></div>
     <script type="module" src="/client/main.ts"></script>
   </body>
 </html>

@@ -10,7 +10,7 @@ An Overcooked-inspired, cartoony 3D Shawarma-themed Monopoly battle built with *
 - **Shawarma Showdowns**: When a chef lands on or passes an active rival, movement pauses for a randomly selected duel: Spit Carve Frenzy, Laffa Order Rush, Precision Amba Pour, or Falling Bamba Catch. The winner earns cash, ties pay both chefs, and the turn resumes where it stopped. Hosts can disable Showdowns in the lobby.
 - **8 Collectible Chef Tokens**: *Shani's Toque*, *HaTikva Spit*, *Mega Laffa*, *Amba Squeeze*, *Kadur Falafel*, *Wolt Scooter*, *Skhug Chili*, and *Mangal Tongs*.
 - **Real-Time Multiplayer & Serverless Fallback**: WebSocket rooms locally, with automatic HTTP `/api/*` fallback for Vercel serverless hosting.
-- **Phone-Friendly Table**: Play in portrait with a bottom action dock or rotate for a wide board with side controls. Tap tiles to inspect, drag to orbit, and use two fingers to pan and zoom.
+- **Edge-to-Edge Mobile Board**: Portrait and landscape both keep the 3D board behind compact, non-scrolling turn controls. Find the roster and secondary tools in the table menu, and opt into fullscreen when the match begins.
 - **Drop-In Multiplayer**: Join an in-progress match through its room code or invite if a seat is free. New chefs start at GO and go after the existing turn order. Refresh the same browser tab to reclaim your seat and continue the match.
 
 ## Quickstart with `mise`

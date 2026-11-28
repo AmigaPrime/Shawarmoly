@@ -1,0 +1,48 @@
+#fullscreen-root {
+  position: fixed;
+  inset: calc(env(safe-area-inset-top, 0px) + 56px) max(8px, env(safe-area-inset-right, 0px)) auto
+    max(8px, env(safe-area-inset-left, 0px));
+  z-index: 20;
+  pointer-events: none;
+}
+
+.fullscreen-prompt {
+  display: grid;
+  gap: 8px;
+  width: min(100%, 25rem);
+  margin-inline: auto;
+  padding: 8px 10px 10px;
+  background: var(--cream);
+  pointer-events: auto;
+}
+
+.fullscreen-prompt h2 {
+  margin: 0;
+  font: 800 1.05rem / 1.15 var(--font-display);
+}
+
+.fullscreen-prompt p {
+  margin: 2px 0 0;
+  color: var(--espresso-soft);
+  font-size: 0.84rem;
+  line-height: 1.25;
+}
+
+.fullscreen-prompt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fullscreen-prompt-actions .btn {
+  min-height: 44px;
+  box-shadow: 0 2px 0 var(--espresso);
+}
+
+@media (orientation: landscape) and (min-width: 480px) {
+  .fullscreen-prompt {
+    width: min(100%, 30rem);
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+}
